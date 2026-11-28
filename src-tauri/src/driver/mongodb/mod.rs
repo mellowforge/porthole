@@ -629,6 +629,7 @@ mod tests {
                 ssl_mode,
                 ssl_root_cert: None,
                 auth_source: auth_source.map(String::from),
+                ssh: None,
             }),
         }
     }

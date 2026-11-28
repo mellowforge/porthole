@@ -16,6 +16,7 @@ import type {
   SavedQuery,
   SchemaTree,
   SortSpec,
+  SshAttempt,
   StatementResult,
   TableRef,
   TxStatus,
@@ -341,7 +342,7 @@ export interface AppState {
   endTransaction: (tabId: string, commit: boolean) => Promise<void>;
   loadConnections: () => Promise<void>;
   openConnections: (selectId?: string) => void;
-  connectTo: (id: string) => Promise<void>;
+  connectTo: (id: string, sshAttempt?: SshAttempt) => Promise<void>;
   loadSavedQueries: () => Promise<void>;
   openSavedQuery: (q: SavedQuery) => void;
   /** A saved tab upserts; an unsaved one needs `name` and becomes saved. Rejects when the backend fails. */
@@ -571,8 +572,8 @@ export const useApp = create<AppState>((set, get) => ({
     set({ screen: "connections", selectedConnectionId: selectId ?? null, historyOpen: false });
   },
 
-  connectTo: async (id) => {
-    const info = await api.connect(id);
+  connectTo: async (id, sshAttempt) => {
+    const info = await (sshAttempt ? api.connect(id, sshAttempt) : api.connect(id));
     let tree: SchemaTree;
     try {
       tree = await api.schemaTree(info.schema);

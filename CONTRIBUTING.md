@@ -73,8 +73,10 @@ Default: `mongodb://root:test@localhost:27060/?authSource=admin,mongodb://root:t
 One test touches the real macOS Keychain and is ignored by default. Run it on a Mac with:
 
 ```sh
-(cd src-tauri && cargo test -- --ignored)
+(cd src-tauri && cargo test --lib keychain_roundtrip -- --ignored)
 ```
+
+Run `bash scripts/test-ssh.sh` for the isolated SSH integration check. It creates disposable SSH keys and a test CA, starts a Docker bastion and three databases, runs the tunnel tests, and tears down the fixtures. The database addresses are only resolvable within the Docker network.
 
 ## Build a local app
 

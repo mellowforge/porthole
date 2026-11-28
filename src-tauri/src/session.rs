@@ -1,6 +1,7 @@
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
+use tokio::sync::watch;
 
 use crate::driver::Driver;
 use crate::error::{AppError, AppResult};
@@ -25,11 +26,55 @@ struct Entry {
 #[derive(Default)]
 pub struct Sessions {
     inner: Mutex<HashMap<String, Entry>>,
+    connecting: Mutex<HashMap<String, PendingConnections>>,
+}
+
+struct PendingConnections {
+    count: usize,
+    closed: watch::Sender<bool>,
+}
+
+pub(crate) struct ConnectingWindow<'a> {
+    sessions: &'a Sessions,
+    label: &'a str,
+    closed: watch::Receiver<bool>,
+}
+
+impl ConnectingWindow<'_> {
+    pub(crate) async fn closed(&mut self) {
+        let _ = self.closed.wait_for(|closed| *closed).await;
+    }
+}
+
+impl Drop for ConnectingWindow<'_> {
+    fn drop(&mut self) {
+        let mut connecting = self.sessions.connecting.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(pending) = connecting.get_mut(self.label) {
+            pending.count -= 1;
+            if pending.count == 0 {
+                connecting.remove(self.label);
+            }
+        }
+    }
 }
 
 impl Sessions {
     fn map(&self) -> MutexGuard<'_, HashMap<String, Entry>> {
         self.inner.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// Keeps a destroyed window's label reserved until its pending Connect has cleaned up.
+    pub(crate) fn reserve_connecting_window<'a>(&'a self, label: &'a str) -> ConnectingWindow<'a> {
+        let mut connecting = self.connecting.lock().unwrap_or_else(|e| e.into_inner());
+        let pending = connecting.entry(label.to_string()).or_insert_with(|| PendingConnections {
+            count: 0, closed: watch::Sender::new(false),
+        });
+        pending.count += 1;
+        ConnectingWindow { sessions: self, label, closed: pending.closed.subscribe() }
+    }
+
+    pub(crate) fn connecting_windows(&self) -> Vec<String> {
+        self.connecting.lock().unwrap_or_else(|e| e.into_inner()).keys().cloned().collect()
     }
 
     /// Stores the session; the one it replaces is closed in the background. The window joins
@@ -93,6 +138,9 @@ impl Sessions {
     /// returned driver. Used when a window is destroyed, before anything else can reuse
     /// its label.
     pub fn take(&self, label: &str) -> Option<Arc<dyn Driver>> {
+        if let Some(pending) = self.connecting.lock().unwrap_or_else(|e| e.into_inner()).get(label) {
+            pending.closed.send_replace(true);
+        }
         self.map().remove(label).map(|e| e.driver)
     }
 
@@ -217,6 +265,7 @@ mod tests {
                 ssl_mode: SslMode::Prefer,
                 ssl_root_cert: None,
                 auth_source: None,
+                ssh: None,
             }),
         }
     }
@@ -348,6 +397,20 @@ mod tests {
         s.remove("w2").await;
         assert_eq!(c1.load(Ordering::SeqCst), 0);
         assert!(s.get("main").await.is_ok());
+    }
+
+    #[tokio::test]
+    async fn closing_a_window_cancels_pending_connections_and_reserves_its_label_until_cleanup() {
+        let sessions = Sessions::default();
+        let mut test = sessions.reserve_connecting_window("window-2");
+        let mut connect = sessions.reserve_connecting_window("window-2");
+        assert!(sessions.take("window-2").is_none());
+        tokio::time::timeout(std::time::Duration::from_secs(1), test.closed()).await.unwrap();
+        tokio::time::timeout(std::time::Duration::from_secs(1), connect.closed()).await.unwrap();
+        drop(test);
+        assert_eq!(sessions.connecting_windows(), vec!["window-2"]);
+        drop(connect);
+        assert!(sessions.connecting_windows().is_empty());
     }
 
     #[tokio::test]

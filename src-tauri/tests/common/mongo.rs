@@ -46,6 +46,7 @@ pub fn mongo_profile(url: &str, database: &str) -> ConnectionProfile {
             ssl_mode: SslMode::Disable,
             ssl_root_cert: None,
             auth_source,
+            ssh: None,
         }),
     }
 }

@@ -19,6 +19,7 @@ pub mod query;
 pub mod secrets;
 pub mod session;
 pub mod sqltext;
+mod ssh;
 pub mod windows;
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
@@ -69,6 +70,7 @@ pub fn run() {
             let secrets: Arc<dyn secrets::SecretStore> = Arc::new(secrets::KeychainStore);
             app.manage(db);
             app.manage(secrets);
+            app.manage(commands::SshSecrets::default());
             app.manage(session::Sessions::default());
             app.manage(query::sessions::QuerySessions::default());
             app.manage(export::ExportJobs::default());
@@ -82,6 +84,8 @@ pub fn run() {
             commands::delete_connection,
             commands::test_connection,
             commands::pick_database_file,
+            commands::pick_ssh_key_file,
+            commands::forget_ssh_passphrase,
             commands::connect,
             commands::disconnect,
             commands::schema_tree,

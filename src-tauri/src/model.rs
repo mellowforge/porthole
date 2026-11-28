@@ -77,6 +77,35 @@ pub struct NetworkTarget {
     /// MongoDB's authentication database; absent for every other kind.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub auth_source: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ssh: Option<SshConfig>,
+}
+
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct SshConfig {
+    pub host: String,
+    pub port: u16,
+    pub user: String,
+    pub auth: SshAuth,
+}
+
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
+#[serde(tag = "method", rename_all = "camelCase", rename_all_fields = "camelCase")]
+pub enum SshAuth {
+    Agent,
+    KeyFile { private_key_path: String },
+}
+
+#[derive(Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct SshAttempt {
+    pub expected_config: Option<SshConfig>,
+    pub approved_fingerprint: Option<String>,
+    pub replacing_fingerprint: Option<String>,
+    pub passphrase: Option<String>,
+    #[serde(default)]
+    pub remember_passphrase: bool,
 }
 
 impl ConnectionProfile {
@@ -139,6 +168,8 @@ struct ProfileWire {
     #[serde(default)]
     auth_source: Option<String>,
     #[serde(default)]
+    ssh: Option<SshConfig>,
+    #[serde(default)]
     file_path: Option<String>,
     #[serde(default)]
     uri: Option<String>,
@@ -153,6 +184,11 @@ impl TryFrom<ProfileWire> for ConnectionProfile {
             None if w.kind == DbKind::Sqlite => TransportTag::File,
             None => TransportTag::Network,
         };
+        if w.ssh.is_some()
+            && (!matches!(tag, TransportTag::Network) || !matches!(w.kind, DbKind::Postgres | DbKind::Mysql))
+        {
+            return Err("SSH tunnels are available for PostgreSQL, MySQL and MariaDB network profiles".into());
+        }
         let transport = match tag {
             TransportTag::Network => {
                 let need = |name: &str| format!("missing field `{name}`");
@@ -164,6 +200,7 @@ impl TryFrom<ProfileWire> for ConnectionProfile {
                     ssl_mode: w.ssl_mode.ok_or_else(|| need("sslMode"))?,
                     ssl_root_cert: w.ssl_root_cert,
                     auth_source: w.auth_source,
+                    ssh: w.ssh,
                 })
             }
             TransportTag::File => Transport::File { file_path: w.file_path.unwrap_or_default() },
@@ -537,6 +574,7 @@ mod tests {
             ssl_mode: SslMode::Prefer,
             ssl_root_cert: None,
             auth_source: None,
+            ssh: None,
         }
     }
 

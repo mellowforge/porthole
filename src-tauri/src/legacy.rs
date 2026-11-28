@@ -242,6 +242,7 @@ mod tests {
                 ssl_mode: SslMode::Prefer,
                 ssl_root_cert: None,
                 auth_source: None,
+                ssh: None,
             }),
         })
         .await

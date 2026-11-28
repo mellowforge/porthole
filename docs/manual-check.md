@@ -221,3 +221,13 @@ A number typed into a column with no declared type (`loose.k`, `typed.anyv`) is 
 ```sh
 sqlite3 "$HOME/Library/Application Support/io.github.mellowforge.porthole/app.db" 'select profile_json from connections'
 ```
+
+## SSH tunnels on macOS
+
+Run `bash scripts/test-ssh.sh --manual` to keep a disposable bastion and database available for the private-key checks.
+
+1. Open the packaged app from Finder. Create a PostgreSQL or MySQL profile for a database reachable from a test bastion. Enable **SSH tunnel** and use a key already loaded into the macOS SSH agent.
+2. Choose **Test connection**. Compare the displayed SHA-256 fingerprint with the bastion’s fingerprint. Cancel once, then test again and approve the matching key. Test again and verify it proceeds without a trust prompt.
+3. Choose **Connect**, browse a table, and run a query. Open another window on the same connection, then close the first window and confirm queries still run in the second.
+4. Edit the profile, switch to an encrypted private key file, and connect. Leave **Remember in Keychain** off, reconnect, and verify the passphrase prompt reappears. Retry with it on, confirm the next connection opens without prompting, then use **Forget saved passphrase** and check that prompting resumes.
+5. Rotate the bastion’s host key. Confirm that testing and connecting stop at the warning. Enter the new fingerprint from the bastion’s administrator and retry. Remove the test connection and verify its saved SSH passphrase is gone from Keychain.

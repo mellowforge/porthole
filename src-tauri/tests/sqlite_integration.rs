@@ -307,6 +307,7 @@ async fn a_type_that_does_not_match_the_address_is_refused_at_connect() {
         ssl_mode: SslMode::Prefer,
         ssl_root_cert: None,
         auth_source: None,
+        ssh: None,
     });
     assert_eq!(driver::connect(&sqlite_net, None).await.err().unwrap(), mismatch);
     let mut pg_uri = sqlite_profile(&path, false);

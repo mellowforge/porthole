@@ -15,6 +15,10 @@ pub fn password_key(connection_id: &str) -> String {
     format!("connection:{connection_id}")
 }
 
+pub fn ssh_passphrase_key(connection_id: &str) -> String {
+    format!("connection:{connection_id}:ssh-passphrase")
+}
+
 /// OS keychain-backed store (macOS Keychain via the `keyring` crate).
 pub struct KeychainStore;
 

@@ -25,6 +25,22 @@ export interface NetworkProfile {
   sslRootCert?: string | null;
   /** MongoDB's authentication database. */
   authSource?: string | null;
+  ssh?: SshConfig;
+}
+
+export interface SshConfig {
+  host: string;
+  port: number;
+  user: string;
+  auth: { method: "agent" } | { method: "keyFile"; privateKeyPath: string };
+}
+
+export interface SshAttempt {
+  expectedConfig?: SshConfig;
+  approvedFingerprint?: string;
+  replacingFingerprint?: string;
+  passphrase?: string;
+  rememberPassphrase?: boolean;
 }
 
 export interface FileProfile {

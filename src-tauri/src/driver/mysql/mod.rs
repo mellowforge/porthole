@@ -23,6 +23,7 @@ use crate::error::{AppError, AppResult};
 use crate::export::RowSink;
 use crate::model::*;
 use crate::query::{QueryLanguage, QuerySession};
+use crate::ssh::Tunnel;
 use crate::sqltext::{split_statements_in, SqlDialect};
 
 mod catalog;
@@ -67,7 +68,16 @@ impl MysqlConfig {
     /// The options for the profile's server address, user, password and database (none when
     /// empty), TLS mode, startup SQL and read-only mode.
     pub fn from_profile(p: &ConnectionProfile, password: Option<String>) -> AppResult<MysqlConfig> {
+        Self::from_profile_with_tunnel(p, password, None)
+    }
+
+    fn from_profile_with_tunnel(
+        p: &ConnectionProfile, password: Option<String>, tunnel: Option<&Tunnel>,
+    ) -> AppResult<MysqlConfig> {
         let net = p.network()?;
+        if net.ssh.is_some() && tunnel.is_none() {
+            return Err(AppError::SshConnection("This profile requires an SSH tunnel.".into()));
+        }
         let startup = p.startup_sql.as_deref().unwrap_or("");
         let chars: Vec<char> = startup.chars().collect();
         let mut setup: Vec<String> = split_statements_in(SqlDialect::Mysql, startup)
@@ -90,14 +100,23 @@ impl MysqlConfig {
             SslMode::VerifyCa => Some(SslOpts::default().with_danger_skip_domain_validation(true)),
             SslMode::VerifyFull => Some(SslOpts::default()),
         }
-        .map(|ssl| match root_cert {
-            Some(path) => ssl.with_root_certs(vec![PathBuf::from(path).into()]),
-            None => ssl,
+        .map(|mut ssl| {
+            if let Some(path) = root_cert {
+                ssl = ssl.with_root_certs(vec![PathBuf::from(path).into()]);
+            }
+            if tunnel.is_some() {
+                ssl = ssl.with_danger_tls_hostname_override(Some(net.host.clone()));
+            }
+            ssl
         });
 
+        let (endpoint, port) = tunnel.map_or_else(|| (net.host.clone(), net.port), |tunnel| {
+            let addr = tunnel.address();
+            (addr.ip().to_string(), addr.port())
+        });
         let opts = OptsBuilder::default()
-            .ip_or_hostname(net.host.clone())
-            .tcp_port(net.port)
+            .ip_or_hostname(endpoint)
+            .tcp_port(port)
             .user(Some(net.user.clone()))
             .pass(password)
             .db_name(Some(net.database.clone()).filter(|d| !d.is_empty()))
@@ -421,6 +440,7 @@ fn display_version(version: &str) -> String {
 }
 
 pub struct MysqlDriver {
+    tunnel: Option<Tunnel>,
     pool: Pool,
     config: MysqlConfig,
     dialect: MysqlDialect,
@@ -435,12 +455,19 @@ pub struct MysqlDriver {
 /// Every failure (address, TLS, login, startup SQL) is an `AppError::Connection` with the
 /// server's or the client's message.
 pub async fn connect_mysql(profile: &ConnectionProfile, password: Option<String>) -> AppResult<MysqlDriver> {
+    connect_with_tunnel(profile, password, None).await
+}
+
+pub(super) async fn connect_with_tunnel(
+    profile: &ConnectionProfile, password: Option<String>, tunnel: Option<Tunnel>,
+) -> AppResult<MysqlDriver> {
     // A direct connection first: it reports the real cause of a failure, and settles `prefer`.
-    let (config, mut probe) = MysqlConfig::from_profile(profile, password)?.resolve().await?;
+    let (config, mut probe) = MysqlConfig::from_profile_with_tunnel(profile, password, tunnel.as_ref())?.resolve().await?;
     let database: mysql_async::Result<Option<Option<String>>> = probe.query_first("SELECT DATABASE()").await;
     probe.disconnect().await.ok();
     Ok(MysqlDriver {
         pool: Pool::new(config.for_pool()),
+        tunnel,
         config,
         dialect: MysqlDialect,
         count_timeout_ms: DEFAULT_COUNT_TIMEOUT_MS,
@@ -656,6 +683,9 @@ impl Driver for MysqlDriver {
         if tokio::time::timeout(CLOSE_WAIT, self.pool.clone().disconnect()).await.is_err() {
             eprintln!("a MySQL connection to {}:{} was still in use at close", self.config.host, self.config.port);
         }
+        if let Some(tunnel) = &self.tunnel {
+            tunnel.close().await;
+        }
     }
 }
 
@@ -682,6 +712,7 @@ mod tests {
                 ssl_mode,
                 ssl_root_cert: None,
                 auth_source: None,
+                ssh: None,
             }),
         }
     }

@@ -37,6 +37,7 @@ Notes:
 - **Environment tags.** Tag a connection Local, Staging or Production. A Production connection asks for confirmation before it writes, both when you save edits and when you run a query that looks like it changes data.
 - **Read-only mode.** A per-connection setting. MongoDB has no read-only sessions, so there Porthole blocks writes itself.
 - **SSL/TLS.** From `disable` up to `verify-full` for server connections.
+- **SSH tunnels.** Reach PostgreSQL, MySQL, and MariaDB through a bastion. Use an SSH agent or private key file and verify the bastion’s host key in the connection form.
 - **Saved queries with `:params`.** Write `where status = :status`, fill in the value, and save. The values are remembered.
 - **History.** ⌘Y lists past runs, grouped by day. Click one to reopen it in a new tab.
 - **Search everything.** ⌘K finds tables, saved queries, connections and actions.
@@ -44,7 +45,6 @@ Notes:
 
 ## Not yet
 
-- SSH tunnel
 - SQL Server
 - Auto-update: to upgrade, download the new version and replace the app
 
@@ -64,6 +64,12 @@ Connection profiles, saved queries, query history and open tabs are stored in:
 ```
 
 Passwords are stored in the macOS Keychain under the service `io.github.mellowforge.porthole`. They are never written to `app.db`.
+
+## Connect through SSH
+
+Enter the database host and port as reachable from the bastion. Open **SSH tunnel**, enable it, and enter the bastion’s address and SSH username. Select **SSH agent** to use the agent available to Porthole via `SSH_AUTH_SOCK`, or choose a private key file. With an encrypted key, you can enter its passphrase when prompted and optionally remember it in Keychain.
+
+Use **Test connection** to verify the setup. On first contact, compare the bastion’s SHA-256 fingerprint with the one supplied by your administrator. Porthole remembers the approved fingerprint. If it changes, verify the replacement with your administrator before entering it in the confirmation prompt. Database SSL/TLS settings still apply to the database connection through the tunnel.
 
 ## Building from source
 

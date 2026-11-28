@@ -14,8 +14,13 @@ use crate::query::sessions::{QuerySessions, QUERY_RUNNING};
 use crate::query::{QueryLanguage, ResultColumn};
 use crate::sqltext::SqlDialect;
 use crate::query::{runner, RunEvent, RunOutcome, RunRequest, StatementResult, TxStatus};
-use crate::secrets::{password_key, SecretStore};
+use crate::secrets::{password_key, ssh_passphrase_key, SecretStore};
 use crate::session::Sessions;
+use crate::ssh;
+
+/// Synchronizes SSH Keychain operations with profile edits and deletions across windows.
+#[derive(Default)]
+pub(crate) struct SshSecrets(tokio::sync::Mutex<()>);
 
 #[tauri::command]
 pub async fn list_connections(db: State<'_, AppDb>) -> AppResult<Vec<ConnectionProfile>> {
@@ -41,7 +46,20 @@ pub async fn save_profile(
     profile: ConnectionProfile,
     password: Option<String>,
 ) -> AppResult<ConnectionProfile> {
+    ssh::validate(&profile)?;
     let is_new = profile.id.is_empty();
+    if !is_new {
+        match db.get_connection(&profile.id).await {
+            Ok(saved) => {
+                let previous = ssh::key_file_config(&saved);
+                if previous.is_some() && previous != ssh::key_file_config(&profile) {
+                    secrets.delete(&ssh_passphrase_key(&profile.id))?;
+                }
+            }
+            Err(AppError::NotFound(_)) => {},
+            Err(error) => return Err(error),
+        }
+    }
     let saved = db.upsert_connection(profile).await?;
     if let Err(e) = apply_password(secrets, &saved.id, password) {
         if is_new
@@ -57,6 +75,11 @@ pub async fn save_profile(
 /// Deletes the stored password first (a missing one is fine), then the profile,
 /// so a failure never leaves a password without its profile.
 pub async fn delete_profile(db: &AppDb, secrets: &dyn SecretStore, id: &str) -> AppResult<()> {
+    match db.get_connection(id).await {
+        Ok(profile) if ssh::key_file_config(&profile).is_some() => secrets.delete(&ssh_passphrase_key(id))?,
+        Ok(_) | Err(AppError::NotFound(_)) => {},
+        Err(error) => return Err(error),
+    }
     secrets.delete(&password_key(id))?;
     db.delete_connection(id).await
 }
@@ -82,73 +105,168 @@ fn notify<S: serde::Serialize + Clone>(app: &AppHandle, event: &str, payload: S)
 
 /// `password`: `None` keeps the stored one, `Some("")` deletes it, `Some(p)` stores it.
 #[tauri::command]
-pub async fn save_connection(
+pub(crate) async fn save_connection(
     app: AppHandle,
     db: State<'_, AppDb>,
     secrets: State<'_, Arc<dyn SecretStore>>,
+    ssh_secrets: State<'_, SshSecrets>,
     profile: ConnectionProfile,
     password: Option<String>,
 ) -> AppResult<ConnectionProfile> {
+    let _guard = ssh_secrets.0.lock().await;
     let saved = save_profile(&db, secrets.inner().as_ref(), profile, password).await?;
     notify(&app, CONNECTIONS_CHANGED, ());
     Ok(saved)
 }
 
 #[tauri::command]
-pub async fn delete_connection(
+pub(crate) async fn delete_connection(
     app: AppHandle,
     db: State<'_, AppDb>,
     secrets: State<'_, Arc<dyn SecretStore>>,
+    ssh_secrets: State<'_, SshSecrets>,
     id: String,
 ) -> AppResult<()> {
+    let _guard = ssh_secrets.0.lock().await;
     delete_profile(&db, secrets.inner().as_ref(), &id).await?;
     notify(&app, CONNECTIONS_CHANGED, ());
     Ok(())
 }
 
+#[tauri::command]
+pub(crate) async fn forget_ssh_passphrase(
+    secrets: State<'_, Arc<dyn SecretStore>>, ssh_secrets: State<'_, SshSecrets>, id: String,
+) -> AppResult<()> {
+    let _guard = ssh_secrets.0.lock().await;
+    secrets.delete(&ssh_passphrase_key(&id))
+}
+
+async fn is_saved_ssh_key(db: &AppDb, profile: &ConnectionProfile) -> AppResult<bool> {
+    if profile.id.is_empty() || ssh::key_file_config(profile).is_none() {
+        return Ok(false);
+    }
+    match db.get_connection(&profile.id).await {
+        Ok(saved) => Ok(ssh::key_file_config(&saved) == ssh::key_file_config(profile)),
+        Err(AppError::NotFound(_)) => Ok(false),
+        Err(error) => Err(error),
+    }
+}
+
+async fn open_driver(
+    db: &AppDb, secrets: &dyn SecretStore, lock: &SshSecrets, profile: &ConnectionProfile,
+    password: Option<String>, attempt: &SshAttempt,
+) -> AppResult<Arc<dyn Driver>> {
+    if let Some(expected) = &attempt.expected_config
+        && ssh::config(profile) != Some(expected)
+    {
+        return Err(AppError::SshConnection("The saved SSH settings changed. Reopen this connection and try again.".into()));
+    }
+    if ssh::config(profile).is_none() {
+        return driver::connect(profile, password).await;
+    }
+    let passphrase = if ssh::key_file_config(profile).is_none() {
+        None
+    } else if let Some(passphrase) = &attempt.passphrase {
+        Some(passphrase.clone())
+    } else {
+        let _guard = lock.0.lock().await;
+        if is_saved_ssh_key(db, profile).await? { secrets.get(&ssh_passphrase_key(&profile.id))? } else { None }
+    };
+    driver::connect_via_ssh(db, profile, password, attempt, passphrase).await
+}
+
+async fn remember_ssh_passphrase(
+    db: &AppDb, secrets: &dyn SecretStore, lock: &SshSecrets, profile: &ConnectionProfile, attempt: &SshAttempt,
+) -> AppResult<()> {
+    if attempt.remember_passphrase && let Some(passphrase) = &attempt.passphrase {
+        let _guard = lock.0.lock().await;
+        if is_saved_ssh_key(db, profile).await? {
+            secrets.set(&ssh_passphrase_key(&profile.id), passphrase)?;
+        }
+    }
+    Ok(())
+}
+
 /// A `None` password falls back to the stored one.
 #[tauri::command]
-pub async fn test_connection(
+pub(crate) async fn test_connection(
+    window: tauri::Window,
+    db: State<'_, AppDb>,
     secrets: State<'_, Arc<dyn SecretStore>>,
+    sessions: State<'_, Sessions>,
     profile: ConnectionProfile,
     password: Option<String>,
+    ssh_attempt: Option<SshAttempt>,
 ) -> AppResult<TestResult> {
-    let password = match password {
-        Some(p) => Some(p),
-        None => secrets.get(&password_key(&profile.id))?,
+    let mut reservation = sessions.reserve_connecting_window(window.label());
+    if window.is_visible().is_err() {
+        return Err(AppError::NotFound("The window was closed while testing the connection".into()));
+    }
+    let test = async {
+        let password = match password {
+            Some(p) => Some(p),
+            None => secrets.get(&password_key(&profile.id))?,
+        };
+        let attempt = ssh_attempt.unwrap_or_default();
+        let secrets = secrets.inner().as_ref();
+        let ssh_secrets = window.state::<SshSecrets>();
+        let driver = open_driver(&db, secrets, &ssh_secrets, &profile, password, &attempt).await?;
+        let result = driver::probe_server(driver).await?;
+        remember_ssh_passphrase(&db, secrets, &ssh_secrets, &profile, &attempt).await?;
+        Ok(result)
     };
-    driver::test_connection(&profile, password).await
+    tokio::select! {
+        _ = reservation.closed() => Err(AppError::NotFound("The window was closed while testing the connection".into())),
+        result = test => result,
+    }
 }
 
 #[tauri::command]
-pub async fn connect(
+pub(crate) async fn connect(
     window: tauri::Window,
     db: State<'_, AppDb>,
     secrets: State<'_, Arc<dyn SecretStore>>,
     sessions: State<'_, Sessions>,
     query_sessions: State<'_, QuerySessions>,
-    jobs: State<'_, ExportJobs>,
     id: String,
+    ssh_attempt: Option<SshAttempt>,
 ) -> AppResult<ConnectedInfo> {
-    // The window's session is about to be replaced: its exports stop, so the old driver's
-    // close (in the background) isn't kept waiting by them.
-    jobs.cancel_window(window.label());
-    query_sessions.close_window(window.label()).await;
-    let profile = db.get_connection(&id).await?;
-    let password = secrets.get(&password_key(&profile.id))?;
-    let driver = driver::connect(&profile, password).await?;
-    let info = match describe(&profile, driver.as_ref()).await {
-        Ok(info) => info,
-        Err(e) => {
+    let mut reservation = sessions.reserve_connecting_window(window.label());
+    if window.is_visible().is_err() {
+        return Err(AppError::NotFound("The window was closed while connecting".into()));
+    }
+    let label = window.label();
+    let connect = async {
+        let ssh_secrets = window.state::<SshSecrets>();
+        let profile = db.get_connection(&id).await?;
+        let password = secrets.get(&password_key(&profile.id))?;
+        let attempt = ssh_attempt.unwrap_or_default();
+        let secrets = secrets.inner().as_ref();
+        let driver = open_driver(&db, secrets, &ssh_secrets, &profile, password, &attempt).await?;
+        let info = match describe(&profile, driver.as_ref()).await {
+            Ok(info) => info,
+            Err(e) => {
+                driver.close().await;
+                return Err(e);
+            }
+        };
+        if let Err(error) = remember_ssh_passphrase(&db, secrets, &ssh_secrets, &profile, &attempt).await {
             driver.close().await;
-            return Err(e);
+            return Err(error);
         }
+        // Stop work belonging to the session about to be replaced.
+        window.state::<ExportJobs>().cancel_window(label);
+        query_sessions.close_window(label).await;
+        Ok((profile, driver, info))
+    };
+    let (profile, driver, info) = tokio::select! {
+        _ = reservation.closed() => return Err(AppError::NotFound("The window was closed while connecting".into())),
+        result = connect => result?,
     };
     // The window may have been closed while we were connecting. Its `Destroyed` cleanup
     // found nothing to remove then, so don't leave a session (and tab-state ownership)
     // behind under a dead label.
     let app = window.app_handle();
-    let label = window.label();
     if !sessions.set_if_alive(label, profile, driver, || app.get_webview_window(label).is_some()).await {
         return Err(AppError::NotFound("The window was closed while connecting".into()));
     }
@@ -618,6 +736,7 @@ mod tests {
                 ssl_mode: SslMode::Prefer,
                 ssl_root_cert: None,
                 auth_source: None,
+                ssh: None,
             }),
         }
     }
@@ -626,6 +745,40 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let db = AppDb::open(&dir.path().join("app.db")).await.unwrap();
         (dir, db)
+    }
+
+    #[tokio::test]
+    async fn ssh_passphrase_is_separate_and_cleared_when_the_identity_changes_or_is_deleted() {
+        let (_dir, db) = db().await;
+        let secrets = MemoryStore::default();
+        let lock = SshSecrets::default();
+        let mut draft = profile("");
+        let Transport::Network(target) = &mut draft.transport else { unreachable!() };
+        target.ssh = Some(SshConfig {
+            host: "bastion".into(), port: 22, user: "user".into(),
+            auth: SshAuth::KeyFile { private_key_path: "/test/key".into() },
+        });
+        let mut saved = save_profile(&db, &secrets, draft, Some("database-password".into())).await.unwrap();
+        let key = ssh_passphrase_key(&saved.id);
+        let mut attempt = SshAttempt { passphrase: Some("key-passphrase".into()), ..Default::default() };
+        remember_ssh_passphrase(&db, &secrets, &lock, &saved, &attempt).await.unwrap();
+        assert_eq!(secrets.get(&key).unwrap(), None);
+        attempt.remember_passphrase = true;
+        remember_ssh_passphrase(&db, &secrets, &lock, &saved, &attempt).await.unwrap();
+        assert_eq!(secrets.get(&key).unwrap().as_deref(), Some("key-passphrase"));
+        assert_eq!(db.get_connection(&saved.id).await.unwrap(), saved);
+        assert!(!serde_json::to_string(&saved).unwrap().contains("key-passphrase"));
+
+        let stale = saved.clone();
+        let Transport::Network(target) = &mut saved.transport else { unreachable!() };
+        target.ssh.as_mut().unwrap().auth = SshAuth::KeyFile { private_key_path: "/test/new-key".into() };
+        let saved = save_profile(&db, &secrets, saved, None).await.unwrap();
+        remember_ssh_passphrase(&db, &secrets, &lock, &stale, &attempt).await.unwrap();
+        assert_eq!(secrets.get(&key).unwrap(), None);
+        assert_eq!(secrets.get(&password_key(&saved.id)).unwrap().as_deref(), Some("database-password"));
+        remember_ssh_passphrase(&db, &secrets, &lock, &saved, &attempt).await.unwrap();
+        delete_profile(&db, &secrets, &saved.id).await.unwrap();
+        assert_eq!(secrets.get(&key).unwrap(), None);
     }
 
     #[tokio::test]
@@ -974,17 +1127,27 @@ async fn ask_save_path(
 /// closed without a choice.
 #[tauri::command]
 pub async fn pick_database_file(window: tauri::Window) -> AppResult<Option<String>> {
+    pick_connection_file(window, Some(("SQLite database", &["sqlite", "sqlite3", "db", "db3"]))).await
+}
+
+#[tauri::command]
+pub async fn pick_ssh_key_file(window: tauri::Window) -> AppResult<Option<String>> {
+    pick_connection_file(window, None).await
+}
+
+async fn pick_connection_file(window: tauri::Window, filter: Option<(&str, &[&str])>) -> AppResult<Option<String>> {
     use tauri_plugin_dialog::DialogExt;
     let (tx, rx) = tokio::sync::oneshot::channel();
-    window
+    let picker = window
         .app_handle()
         .dialog()
         .file()
-        .set_parent(&window)
-        .add_filter("SQLite database", &["sqlite", "sqlite3", "db", "db3"])
-        .pick_file(move |path| {
-            let _ = tx.send(path);
-        });
+        .set_parent(&window);
+    let picker = match filter {
+        Some((name, extensions)) => picker.add_filter(name, extensions),
+        None => picker,
+    };
+    picker.pick_file(move |path| { let _ = tx.send(path); });
     let chosen = rx.await.map_err(|_| AppError::Query("The file dialog closed unexpectedly".into()))?;
     chosen.map(chosen_file_path).transpose()
 }
