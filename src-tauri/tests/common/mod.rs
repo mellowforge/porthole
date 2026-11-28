@@ -33,6 +33,7 @@ pub fn profile_from_url(url: &str) -> ConnectionProfile {
             ssl_mode: SslMode::Disable,
             ssl_root_cert: None,
             auth_source: None,
+            ssh: None,
         }),
     }
 }

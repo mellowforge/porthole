@@ -301,7 +301,8 @@ pub fn open(app: &AppHandle) -> AppResult<()> {
     let windows = app.webview_windows();
     let focused = windows.values().find(|w| w.is_focused().unwrap_or(false)).and_then(logical_position);
     let main = windows.get(MAIN_LABEL).and_then(logical_position);
-    let existing: Vec<String> = windows.into_keys().collect();
+    let existing: Vec<String> = windows.into_keys()
+        .chain(app.state::<crate::session::Sessions>().connecting_windows()).collect();
     config.label = next_label(&existing);
     config.url = WebviewUrl::default();
     if let Some((x, y)) = cascade_position(focused, main) {

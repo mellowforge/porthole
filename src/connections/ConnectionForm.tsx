@@ -1,10 +1,11 @@
-import { useState } from "react";
+import { useRef, useState } from "react";
 import * as api from "../api/tauri";
-import type { ConnectionProfile, DbKind, Environment, NetworkProfile, ProfileBase, SslMode } from "../api/types";
+import type { ConnectionProfile, DbKind, Environment, NetworkProfile, ProfileBase, SshAttempt, SslMode } from "../api/types";
 import { Button } from "../components/Button";
 import { useShortcuts } from "../hooks/useShortcuts";
 import { useApp } from "../state/store";
 import { capabilities } from "./profile";
+import { sshChallenge, SshPrompt, SshSettings } from "./SshSettings";
 
 export const newProfile = (): ConnectionProfile => ({
   id: "",
@@ -70,16 +71,26 @@ function validate(p: ConnectionProfile): string | null {
   if (!Number.isInteger(p.connectTimeoutSecs) || p.connectTimeoutSecs < 1) return "Timeout must be a whole number of seconds, at least 1";
   const limit = p.statementTimeoutSecs;
   if (p.kind === "mongodb" && limit !== undefined && (!Number.isInteger(limit) || limit < 1 || limit > MAX_STATEMENT_LIMIT)) return STATEMENT_LIMIT_ERROR;
+  if (p.transport === "network" && p.ssh && (!Number.isInteger(p.ssh.port) || p.ssh.port < 1 || p.ssh.port > 65535)) {
+    return "SSH port must be a whole number from 1 to 65535";
+  }
   return null;
 }
 
 /** Checked when the user tests, saves or connects, so an empty new form doesn't start with an error. */
-const missing = (p: ConnectionProfile): string | null =>
-  p.transport === "file" && p.filePath.trim() === "" ? "Choose a database file." : null;
+function missing(p: ConnectionProfile): string | null {
+  if (p.transport === "file" && !p.filePath.trim()) return "Choose a database file.";
+  if (p.transport === "network" && p.ssh) {
+    if (!p.ssh.host.trim() || !p.ssh.user.trim()) return "Enter the SSH host and username.";
+    if (p.ssh.auth.method === "keyFile" && !p.ssh.auth.privateKeyPath.trim()) return "Choose an SSH private key file.";
+  }
+  return null;
+}
 
 const errorMessage = (e: unknown) => (e as { message?: string })?.message ?? String(e);
 
 type Status = { kind: "ok" | "error"; text: string } | null;
+type ConnectionAction = (attempt?: SshAttempt) => Promise<Status | void>;
 
 interface Props {
   initial: ConnectionProfile;
@@ -91,14 +102,26 @@ export function ConnectionForm({ initial, onSaved, onDeleted }: Props) {
   const connectTo = useApp((s) => s.connectTo);
   const activeId = useApp((s) => s.active?.profile?.id);
   const [p, setP] = useState(initial);
+  const [savedSsh, setSavedSsh] = useState(initial.transport === "network" ? initial.ssh : undefined);
   const [password, setPassword] = useState("");
   const [passwordTouched, setPasswordTouched] = useState(false);
   const [status, setStatus] = useState<Status>(null);
   const [busy, setBusy] = useState(false);
   const [confirmingDelete, setConfirmingDelete] = useState(false);
+  const [prompt, setPrompt] = useState<{
+    challenge: NonNullable<ReturnType<typeof sshChallenge>>;
+    revision: number;
+    canRemember: boolean;
+    retry: (attempt: SshAttempt) => void;
+  } | null>(null);
+  const revision = useRef(0);
   const isSaved = p.id !== "";
   const isActive = isSaved && activeId === p.id;
   const invalid = validate(p);
+  const clearPrompt = () => {
+    revision.current++;
+    setPrompt(null);
+  };
 
   const set = <K extends keyof ProfileBase>(key: K, value: ProfileBase[K]) =>
     setP((cur) => ({ ...cur, [key]: value }));
@@ -149,30 +172,57 @@ export function ConnectionForm({ initial, onSaved, onDeleted }: Props) {
     }
   };
 
+  const runConnection = (action: ConnectionAction, canRemember: boolean) => {
+    clearPrompt();
+    const started = revision.current;
+    const tryConnection = (attempt?: SshAttempt) => {
+      setPrompt(null);
+      return run(async () => {
+        try {
+          return await action(attempt);
+        } catch (error) {
+          const challenge = sshChallenge(error);
+          if (!challenge) throw error;
+          if (revision.current === started) {
+            setPrompt({ challenge, revision: started, canRemember, retry: (next) => void tryConnection({ ...attempt, ...next }) });
+          }
+        }
+      });
+    };
+    return tryConnection();
+  };
+
   const mongodb = p.kind === "mongodb";
   // A file has no password.
   const network = p.transport === "network";
+  const supportsSsh = network && (p.kind === "postgres" || p.kind === "mysql");
   const savePassword = network && passwordTouched ? password : undefined;
   const testPassword = network && (!isSaved || passwordTouched) ? password : undefined;
 
   const save = async () => {
     const result = await api.saveConnection(p, savePassword);
     setP((cur) => ({ ...cur, id: result.id }));
+    setSavedSsh(result.transport === "network" ? result.ssh : undefined);
     await onSaved(result);
     return result;
   };
 
   const test = () =>
-    run(async () => {
-      const r = await api.testConnection(p, testPassword);
+    runConnection(async (attempt) => {
+      const r = await (attempt ? api.testConnection(p, testPassword, attempt) : api.testConnection(p, testPassword));
       return { kind: "ok", text: `✓ Test passed · ${r.latencyMs} ms` };
-    });
-  const saveOnly = () => run(async () => void (await save()));
-  const connect = () =>
-    run(async () => {
-      const saved = await save();
-      await connectTo(saved.id);
-    });
+    }, isSaved && network && JSON.stringify(p.ssh) === JSON.stringify(savedSsh));
+  const saveOnly = () => {
+    clearPrompt();
+    return run(async () => void (await save()));
+  };
+  const connect = () => {
+    let savedId: string | undefined;
+    return runConnection(async (attempt) => {
+      savedId ??= (await save()).id;
+      await (network && p.ssh ? connectTo(savedId, { ...attempt, expectedConfig: p.ssh }) : connectTo(savedId));
+    }, true);
+  };
   // Two-step delete: window.confirm() is unreliable in the Tauri webview.
   const remove = () => {
     setConfirmingDelete(false);
@@ -182,7 +232,7 @@ export function ConnectionForm({ initial, onSaved, onDeleted }: Props) {
     }, false);
   };
 
-  useShortcuts({ "mod+enter": () => void (confirmingDelete || busy || invalid || p.transport === "uri" || connect()) });
+  useShortcuts({ "mod+enter": () => void (confirmingDelete || prompt || busy || invalid || p.transport === "uri" || connect()) });
 
   const choose = async () => {
     try {
@@ -205,7 +255,9 @@ export function ConnectionForm({ initial, onSaved, onDeleted }: Props) {
   }
 
   return (
-    <form className="conn-form" onSubmit={(e) => e.preventDefault()}>
+    <form className="conn-form" onSubmit={(e) => e.preventDefault()} onChangeCapture={(e) => {
+      if (!(e.target as Element).closest(".conn-ssh-prompt")) clearPrompt();
+    }}>
       <header className="conn-form-head">
         <div>
           <div className="conn-form-kicker">{isSaved ? "Edit connection" : "New connection"}</div>
@@ -232,6 +284,7 @@ export function ConnectionForm({ initial, onSaved, onDeleted }: Props) {
               disabled={!t.enabled || isSaved}
               className="conn-type"
               onClick={() => {
+                clearPrompt();
                 setP((cur) => withKind(cur, t.kind));
                 setStatus(null);
               }}
@@ -347,11 +400,21 @@ export function ConnectionForm({ initial, onSaved, onDeleted }: Props) {
               </div>
             </details>
 
-            <details>
-              <summary>
-                SSH tunnel <span className="conn-summary-value">Coming later</span>
-              </summary>
-            </details>
+            {supportsSsh && <SshSettings ssh={p.ssh} busy={busy} onChange={(ssh) => {
+              clearPrompt();
+              setNet("ssh", ssh);
+            }} chooseKey={() => void run(async () => {
+              const path = await api.pickSshKeyFile();
+              if (path === null) return;
+              clearPrompt();
+              setP((cur) => cur.transport === "network" && cur.ssh?.auth.method === "keyFile"
+                ? { ...cur, ssh: { ...cur.ssh, auth: { method: "keyFile", privateKeyPath: path } } }
+                : cur);
+            }, false)} forget={isSaved ? () => void run(async () => {
+              clearPrompt();
+              await api.forgetSshPassphrase(p.id);
+              return { kind: "ok", text: "Saved SSH passphrase removed." };
+            }, false) : undefined} />}
           </>
         )}
 
@@ -401,6 +464,9 @@ export function ConnectionForm({ initial, onSaved, onDeleted }: Props) {
         </details>
       </div>
 
+      {prompt && <SshPrompt key={`${prompt.revision}:${prompt.challenge.kind}`} challenge={prompt.challenge} canRemember={prompt.canRemember}
+        onRetry={prompt.retry} onCancel={clearPrompt} />}
+
       <footer className="conn-actions">
         {confirmingDelete ? (
           <>
@@ -416,6 +482,7 @@ export function ConnectionForm({ initial, onSaved, onDeleted }: Props) {
                 danger
                 label="Delete"
                 onClick={() => {
+                  clearPrompt();
                   setStatus(null);
                   setConfirmingDelete(true);
                 }}

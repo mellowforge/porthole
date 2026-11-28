@@ -40,10 +40,23 @@ pub struct SessionConfig {
 /// Builds the session settings from a profile. Fails only on TLS setup (e.g. an
 /// unreadable CA file).
 pub fn session_config(profile: &ConnectionProfile, password: Option<String>) -> AppResult<SessionConfig> {
+    session_config_with_address(profile, password, None)
+}
+
+pub(super) fn session_config_with_address(
+    profile: &ConnectionProfile, password: Option<String>, address: Option<std::net::SocketAddr>,
+) -> AppResult<SessionConfig> {
     let net = profile.network()?;
+    if net.ssh.is_some() && address.is_none() {
+        return Err(AppError::SshConnection("This profile requires an SSH tunnel.".into()));
+    }
     let mut pg = tokio_postgres::Config::new();
+    if let Some(address) = address {
+        // tokio-postgres uses hostaddr for TCP and host for TLS, including CancelRequest.
+        pg.hostaddr(address.ip());
+    }
     pg.host(&net.host)
-        .port(net.port)
+        .port(address.map_or(net.port, |addr| addr.port()))
         .user(&net.user)
         .dbname(&net.database)
         .application_name("Porthole")

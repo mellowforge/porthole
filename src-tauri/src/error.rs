@@ -5,6 +5,17 @@ use serde::Serialize;
 pub enum AppError {
     #[error("connection error: {0}")]
     Connection(String),
+    #[error("SSH connection error: {0}")]
+    SshConnection(String),
+    #[error("SSH key passphrase: {0}")]
+    SshPassphrase(String),
+    #[error("SSH host key: {message}")]
+    SshHostKey {
+        message: String,
+        algorithm: String,
+        fingerprint: String,
+        previous_fingerprint: Option<String>,
+    },
     #[error("query error: {0}")]
     Query(String),
     #[error("filter error at {position}: {message}")]
@@ -35,6 +46,10 @@ impl AppError {
     fn kind(&self) -> &'static str {
         match self {
             AppError::Connection(_) => "connection",
+            AppError::SshConnection(_) => "sshConnection",
+            AppError::SshPassphrase(_) => "sshPassphrase",
+            AppError::SshHostKey { previous_fingerprint: Some(_), .. } => "sshHostChanged",
+            AppError::SshHostKey { .. } => "sshHostUnknown",
             AppError::Query(_) => "query",
             AppError::Filter { .. } => "filter",
             AppError::NotFound(_) => "notFound",
@@ -50,13 +65,16 @@ impl AppError {
     pub fn message(&self) -> &str {
         match self {
             AppError::Connection(m)
+            | AppError::SshConnection(m)
+            | AppError::SshPassphrase(m)
             | AppError::Query(m)
             | AppError::NotFound(m)
             | AppError::Storage(m)
             | AppError::Secret(m)
             | AppError::Unsupported(m)
             | AppError::Uncertain(m) => m,
-            AppError::Filter { message, .. } | AppError::PartlySaved { message, .. } => message,
+            AppError::Filter { message, .. } | AppError::PartlySaved { message, .. }
+            | AppError::SshHostKey { message, .. } => message,
         }
     }
 }
@@ -66,6 +84,8 @@ impl Serialize for AppError {
         let len = match self {
             AppError::Filter { .. } | AppError::PartlySaved { uncertain: false, .. } => 3,
             AppError::PartlySaved { uncertain: true, .. } => 4,
+            AppError::SshHostKey { previous_fingerprint: None, .. } => 4,
+            AppError::SshHostKey { .. } => 5,
             _ => 2,
         };
         let mut m = s.serialize_map(Some(len))?;
@@ -78,6 +98,13 @@ impl Serialize for AppError {
                 // Only when set, so a known-failure partial save keeps its original shape.
                 if *uncertain {
                     m.serialize_entry("uncertain", &true)?;
+                }
+            }
+            AppError::SshHostKey { algorithm, fingerprint, previous_fingerprint, .. } => {
+                m.serialize_entry("algorithm", algorithm)?;
+                m.serialize_entry("fingerprint", fingerprint)?;
+                if let Some(previous) = previous_fingerprint {
+                    m.serialize_entry("previousFingerprint", previous)?;
                 }
             }
             _ => {}

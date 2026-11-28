@@ -115,11 +115,27 @@ pub async fn connect(
     password: Option<String>,
 ) -> AppResult<Arc<dyn Driver>> {
     check_transport(profile)?;
+    if crate::ssh::config(profile).is_some() {
+        return Err(AppError::SshConnection("This profile requires an SSH tunnel.".into()));
+    }
     match profile.kind {
         DbKind::Postgres => Ok(Arc::new(postgres::connect_postgres(profile, password).await?)),
         DbKind::Sqlite => Ok(Arc::new(sqlite::connect_sqlite(profile).await?)),
         DbKind::Mysql => Ok(Arc::new(mysql::connect_mysql(profile, password).await?)),
         DbKind::Mongodb => mongodb::connect_mongodb(profile, password).await,
+        ref other => Err(unsupported(other)),
+    }
+}
+
+pub async fn connect_via_ssh(
+    db: &crate::appdb::AppDb, profile: &ConnectionProfile, password: Option<String>,
+    attempt: &SshAttempt, passphrase: Option<String>,
+) -> AppResult<Arc<dyn Driver>> {
+    check_transport(profile)?;
+    let tunnel = crate::ssh::Tunnel::open(db, profile, attempt, passphrase).await?;
+    match profile.kind {
+        DbKind::Postgres => Ok(Arc::new(postgres::connect_with_tunnel(profile, password, Some(tunnel)).await?)),
+        DbKind::Mysql => Ok(Arc::new(mysql::connect_with_tunnel(profile, password, Some(tunnel)).await?)),
         ref other => Err(unsupported(other)),
     }
 }
@@ -130,6 +146,10 @@ pub async fn test_connection(
     password: Option<String>,
 ) -> AppResult<TestResult> {
     let driver = connect(profile, password).await?;
+    probe_server(driver).await
+}
+
+pub(crate) async fn probe_server(driver: Arc<dyn Driver>) -> AppResult<TestResult> {
     let started = Instant::now();
     let version = driver.server_version().await;
     let latency_ms = started.elapsed().as_millis() as u64;

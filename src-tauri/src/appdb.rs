@@ -61,6 +61,24 @@ impl AppDb {
         serde_json::from_str(&row.try_get::<String, _>(0).map_err(storage)?).map_err(storage)
     }
 
+    pub(crate) async fn ssh_fingerprint(&self, host: &str, port: u16) -> AppResult<Option<String>> {
+        sqlx::query_scalar("SELECT fingerprint FROM ssh_host_keys WHERE host = ? AND port = ?")
+            .bind(host).bind(port as i64).fetch_optional(&self.pool).await.map_err(storage)
+    }
+
+    pub(crate) async fn trust_ssh_fingerprint(
+        &self, host: &str, port: u16, previous: Option<&str>, fingerprint: &str,
+    ) -> AppResult<bool> {
+        let result = sqlx::query(
+            "INSERT INTO ssh_host_keys (host, port, fingerprint) VALUES (?, ?, ?) \
+             ON CONFLICT(host, port) DO UPDATE SET fingerprint = excluded.fingerprint \
+             WHERE ssh_host_keys.fingerprint = ? OR ssh_host_keys.fingerprint = excluded.fingerprint",
+        )
+        .bind(host).bind(port as i64).bind(fingerprint).bind(previous)
+        .execute(&self.pool).await.map_err(storage)?;
+        Ok(result.rows_affected() != 0)
+    }
+
     pub async fn upsert_connection(&self, mut profile: ConnectionProfile) -> AppResult<ConnectionProfile> {
         if profile.id.is_empty() {
             profile.id = uuid::Uuid::new_v4().to_string();
@@ -277,6 +295,7 @@ mod tests {
                 ssl_mode: SslMode::Prefer,
                 ssl_root_cert: None,
                 auth_source: None,
+                ssh: None,
             }),
         }
     }
@@ -367,8 +386,21 @@ mod tests {
                 ssl_mode: SslMode::Prefer,
                 ssl_root_cert: None,
                 auth_source: None,
+                ssh: None,
             })
         );
+    }
+
+    #[tokio::test]
+    async fn ssh_host_keys_are_pinned_per_endpoint_and_rotation_requires_the_current_pin() {
+        let (_dir, db) = db().await;
+        assert!(db.trust_ssh_fingerprint("bastion", 22, None, "old").await.unwrap());
+        assert!(!db.trust_ssh_fingerprint("bastion", 22, None, "new").await.unwrap());
+        assert!(db.trust_ssh_fingerprint("bastion", 2222, None, "other").await.unwrap());
+        assert!(db.trust_ssh_fingerprint("bastion", 22, Some("old"), "new").await.unwrap());
+        assert!(!db.trust_ssh_fingerprint("bastion", 22, Some("old"), "stale").await.unwrap());
+        assert_eq!(db.ssh_fingerprint("bastion", 22).await.unwrap().as_deref(), Some("new"));
+        assert_eq!(db.ssh_fingerprint("bastion", 2222).await.unwrap().as_deref(), Some("other"));
     }
 
     fn sq(conn: &str, name: &str) -> SavedQuery {

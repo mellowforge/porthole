@@ -1,0 +1,55 @@
+services:
+  ssh-bastion:
+    build: .
+    ports:
+      - "127.0.0.1::22"
+    volumes:
+      - "${PORTHOLE_SSH_FIXTURE_DIR:?run scripts/test-ssh.sh}:/fixture:ro"
+    healthcheck:
+      test: ["CMD", "nc", "-z", "127.0.0.1", "22"]
+      interval: 2s
+      timeout: 2s
+      retries: 20
+  pg-ssh-fixture:
+    image: postgres:17-alpine
+    environment:
+      POSTGRES_PASSWORD: test
+      POSTGRES_DB: app_test
+    volumes:
+      - "${PORTHOLE_SSH_FIXTURE_DIR:?run scripts/test-ssh.sh}:/fixture:ro"
+    entrypoint: ["sh", "-ec", "mkdir -p /tls; cp /fixture/pg-ssh-fixture.* /tls/; chown -R postgres:postgres /tls; chmod 600 /tls/pg-ssh-fixture.key; exec docker-entrypoint.sh postgres -c ssl=on -c ssl_cert_file=/tls/pg-ssh-fixture.crt -c ssl_key_file=/tls/pg-ssh-fixture.key"]
+    networks:
+      default:
+        aliases: [pg-ssh-wrong-name]
+    healthcheck:
+      test: ["CMD", "pg_isready", "-h", "127.0.0.1", "-U", "postgres"]
+      interval: 2s
+      timeout: 2s
+      retries: 45
+  mysql-ssh-fixture:
+    image: mysql:8.4
+    environment:
+      MYSQL_ROOT_PASSWORD: test
+      MYSQL_ROOT_HOST: "%"
+      MYSQL_DATABASE: app_test
+    volumes:
+      - "${PORTHOLE_SSH_FIXTURE_DIR:?run scripts/test-ssh.sh}:/fixture:ro"
+    entrypoint: ["sh", "-ec", "mkdir -p /tls; cp /fixture/mysql-ssh-fixture.* /fixture/ca.crt /tls/; chown -R mysql:mysql /tls; chmod 600 /tls/mysql-ssh-fixture.key; exec docker-entrypoint.sh mysqld --ssl-cert=/tls/mysql-ssh-fixture.crt --ssl-key=/tls/mysql-ssh-fixture.key --ssl-ca=/tls/ca.crt"]
+    networks:
+      default:
+        aliases: [mysql-ssh-wrong-name]
+    healthcheck:
+      test: ["CMD", "mysqladmin", "ping", "-h", "127.0.0.1"]
+      interval: 2s
+      timeout: 2s
+      retries: 45
+  maria-ssh-fixture:
+    image: mariadb:11.4
+    environment:
+      MARIADB_ROOT_PASSWORD: test
+      MARIADB_DATABASE: app_test
+    healthcheck:
+      test: ["CMD", "healthcheck.sh", "--connect", "--innodb_initialized"]
+      interval: 2s
+      timeout: 2s
+      retries: 45

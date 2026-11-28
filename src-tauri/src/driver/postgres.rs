@@ -7,16 +7,18 @@ use async_trait::async_trait;
 use sqlx::postgres::{PgConnectOptions, PgConnection, PgPoolOptions, PgRow, PgSslMode};
 use sqlx::{AssertSqlSafe, Connection, PgPool, Row};
 
-use super::pg_session::{session_config, PgQuerySession, SessionConfig};
+use super::pg_session::{session_config_with_address, PgQuerySession, SessionConfig};
 use super::{Dialect, Driver, PostgresDialect, DEFAULT_COUNT_TIMEOUT_MS};
 use crate::error::{AppError, AppResult};
 use crate::export::{ExportColumn, RowSink};
 use crate::model::*;
 use crate::query::{QueryLanguage, QuerySession};
 use crate::sqltext::SqlDialect;
+use crate::ssh::Tunnel;
 
 pub struct PostgresDriver {
     pool: PgPool,
+    tunnel: Option<Tunnel>,
     dialect: PostgresDialect,
     /// `statement_timeout` for row counts, in milliseconds.
     count_timeout_ms: u64,
@@ -157,9 +159,18 @@ pub async fn connect_postgres(
     profile: &ConnectionProfile,
     password: Option<String>,
 ) -> AppResult<PostgresDriver> {
+    connect_with_tunnel(profile, password, None).await
+}
+
+pub(super) async fn connect_with_tunnel(
+    profile: &ConnectionProfile, password: Option<String>, tunnel: Option<Tunnel>,
+) -> AppResult<PostgresDriver> {
     // Built first so a bad CA file is reported before any network traffic.
     let net = profile.network()?;
-    let session = session_config(profile, password.clone())?;
+    if net.ssh.is_some() && tunnel.is_none() {
+        return Err(AppError::SshConnection("This profile requires an SSH tunnel.".into()));
+    }
+    let session = session_config_with_address(profile, password.clone(), tunnel.as_ref().map(Tunnel::address))?;
     let mut options = PgConnectOptions::new()
         .host(&net.host)
         .port(net.port)
@@ -167,6 +178,9 @@ pub async fn connect_postgres(
         .database(&net.database)
         .application_name("Porthole")
         .ssl_mode(ssl_mode(&net.ssl_mode));
+    if let Some(tunnel) = &tunnel {
+        options = options.socket(tunnel.postgres_socket_dir()?);
+    }
     if let Some(pw) = password {
         options = options.password(&pw);
     }
@@ -205,7 +219,7 @@ pub async fn connect_postgres(
             Box::pin(async move { setup_session(conn, startup_sql.as_deref(), read_only).await })
         })
         .connect_lazy_with(options.clone());
-    Ok(PostgresDriver { pool, dialect: PostgresDialect, count_timeout_ms: DEFAULT_COUNT_TIMEOUT_MS,
+    Ok(PostgresDriver { pool, tunnel, dialect: PostgresDialect, count_timeout_ms: DEFAULT_COUNT_TIMEOUT_MS,
         save_statement_timeout_ms: DEFAULT_SAVE_STATEMENT_TIMEOUT_MS,
         session,
         options,
@@ -1152,6 +1166,9 @@ impl Driver for PostgresDriver {
     }
 
     async fn close(&self) {
+        if let Some(tunnel) = &self.tunnel {
+            tunnel.close().await;
+        }
         self.pool.close().await;
     }
 }

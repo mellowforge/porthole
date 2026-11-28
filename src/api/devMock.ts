@@ -479,6 +479,10 @@ export async function mockInvoke(cmd: string, args?: Record<string, unknown>): P
       );
     case "pick_database_file":
       return delay("/Users/me/data/picked.sqlite");
+    case "pick_ssh_key_file":
+      return delay("/Users/me/.ssh/id_ed25519");
+    case "forget_ssh_passphrase":
+      return delay(undefined);
     case "connect": {
       const profile = connections.find((c) => c.id === args?.id) ?? connections[0];
       connected = profile;

@@ -16,6 +16,7 @@ import type {
   SavedQuery,
   SchemaTree,
   SqlAnalysis,
+  SshAttempt,
   TablePage,
   TableQuery,
   TableRef,
@@ -48,13 +49,17 @@ export const deleteConnection = (id: string): Promise<void> => invoke("delete_co
 
 /** Opens the file dialog for a SQLite database file; `null` when it was closed without a choice. */
 export const pickDatabaseFile = (): Promise<string | null> => invoke("pick_database_file");
+export const pickSshKeyFile = (): Promise<string | null> => invoke("pick_ssh_key_file");
+export const forgetSshPassphrase = (id: string): Promise<void> => invoke("forget_ssh_passphrase", { id });
 
 export const testConnection = (
   profile: ConnectionProfile,
   password?: string | null,
-): Promise<TestResult> => invoke("test_connection", { profile, password });
+  sshAttempt?: SshAttempt,
+): Promise<TestResult> => invoke("test_connection", { profile, password, ...(sshAttempt && { sshAttempt }) });
 
-export const connect = (id: string): Promise<ConnectedInfo> => invoke("connect", { id });
+export const connect = (id: string, sshAttempt?: SshAttempt): Promise<ConnectedInfo> =>
+  invoke("connect", { id, ...(sshAttempt && { sshAttempt }) });
 
 export const disconnect = (): Promise<void> => invoke("disconnect");
 
