@@ -1,6 +1,6 @@
 import { useEffect, useMemo, useRef, useState } from "react";
 import * as api from "../api/tauri";
-import { isRegisteredShortcut, useShortcuts } from "../hooks/useShortcuts";
+import { isRegisteredShortcut, matchesShortcut, useShortcuts } from "../hooks/useShortcuts";
 import { errorMessage, newWindowFailed, useApp } from "../state/store";
 import { filterItems, KIND_LABELS, paletteItems } from "./paletteItems";
 
@@ -61,7 +61,7 @@ export function CommandPalette() {
   const onKeyDown = (e: React.KeyboardEvent) => {
     // Page shortcuts (⌘T, ⌘W...) must not act on the page behind the palette. ⌘K still toggles it.
     // React's root listener runs before the window listeners, which skip prevented events.
-    if ((e.metaKey || e.ctrlKey) && !(e.metaKey && !e.ctrlKey && !e.altKey && !e.shiftKey && e.key.toLowerCase() === "k") && isRegisteredShortcut(e.nativeEvent)) {
+    if (!matchesShortcut(e.nativeEvent, "mod+k") && isRegisteredShortcut(e.nativeEvent)) {
       e.preventDefault();
     }
     if (e.key === "Escape") {

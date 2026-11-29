@@ -108,12 +108,15 @@ button {
   align-items: center;
   height: 52px;
   box-sizing: border-box;
-  padding: 0 16px 0 80px; /* clears the macOS traffic lights */
+  padding: 0 16px;
   background: var(--toolbar);
   border-bottom: 1px solid var(--border);
   font-weight: 600;
   user-select: none;
   -webkit-user-select: none;
+}
+:root[data-platform="mac"] .conn-titlebar {
+  padding-left: 80px;
 }
 .conn-body { display: flex; flex: 1; min-height: 0; }
 

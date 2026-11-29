@@ -19,7 +19,7 @@ pub fn ssh_passphrase_key(connection_id: &str) -> String {
     format!("connection:{connection_id}:ssh-passphrase")
 }
 
-/// OS keychain-backed store (macOS Keychain via the `keyring` crate).
+/// Native credential storage selected by the platform-specific keyring features.
 pub struct KeychainStore;
 
 impl KeychainStore {
@@ -30,6 +30,10 @@ impl KeychainStore {
 
 // Maps keyring errors without ever including secret values.
 fn secret_err(e: keyring::Error) -> AppError {
+    #[cfg(target_os = "linux")]
+    if matches!(e, keyring::Error::NoStorageAccess(_) | keyring::Error::PlatformFailure(_)) {
+        return AppError::Secret("Unlock your desktop keyring and check that a Secret Service provider is running.".into());
+    }
     AppError::Secret(e.to_string())
 }
 
@@ -100,7 +104,7 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "touches the real macOS Keychain"]
+    #[ignore = "touches the real OS credential store"]
     fn keychain_roundtrip() {
         let s = KeychainStore;
         let key = format!("test:{}", uuid::Uuid::new_v4());

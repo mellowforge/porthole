@@ -179,7 +179,15 @@ pub(super) async fn connect_with_tunnel(
         .application_name("Porthole")
         .ssl_mode(ssl_mode(&net.ssl_mode));
     if let Some(tunnel) = &tunnel {
-        options = options.socket(tunnel.postgres_socket_dir()?);
+        #[cfg(unix)]
+        {
+            options = options.socket(tunnel.postgres_socket_dir()?);
+        }
+        #[cfg(windows)]
+        {
+            let address = tunnel.address();
+            options = options.host(&address.ip().to_string()).port(address.port());
+        }
     }
     if let Some(pw) = password {
         options = options.password(&pw);

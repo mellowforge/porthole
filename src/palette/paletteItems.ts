@@ -1,3 +1,4 @@
+import { shortcutLabel } from "../platform";
 import type { DbKind, FunctionInfo } from "../api/types";
 import type { AppState } from "../state/store";
 import { switchConnection } from "../shell/connectionFlow";
@@ -49,7 +50,7 @@ export interface PaletteDeps {
 export function paletteItems(state: AppState, deps: PaletteDeps): PaletteItem[] {
   const items: PaletteItem[] = [];
   const action = (id: string, label: string, run: () => void, shortcut?: string) =>
-    items.push({ id: `action:${id}`, kind: "action", label, shortcut, run });
+    items.push({ id: `action:${id}`, kind: "action", label, shortcut: shortcut && shortcutLabel(shortcut), run });
 
   const workspace = state.screen === "workspace" && !!state.active;
   if (workspace) {

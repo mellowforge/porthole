@@ -54,6 +54,23 @@ describe("useShortcuts", () => {
     expect(handler).not.toHaveBeenCalled();
   });
 
+  it.each(["Win32", "Linux x86_64"])("uses Ctrl as the primary modifier on %s", (platform) => {
+    const platformProperty = Object.getOwnPropertyDescriptor(navigator, "platform")!;
+    Object.defineProperty(navigator, "platform", { value: platform, configurable: true });
+    try {
+      const close = vi.fn();
+      const { getByLabelText } = render(<Host map={{ "mod+w": close }} />);
+      const input = getByLabelText("field");
+      fireEvent.keyDown(input, { key: "w", metaKey: true });
+      fireEvent.keyDown(input, { key: "w", ctrlKey: true, metaKey: true });
+      expect(close).not.toHaveBeenCalled();
+      fireEvent.keyDown(input, { key: "w", ctrlKey: true });
+      expect(close).toHaveBeenCalledTimes(1);
+    } finally {
+      Object.defineProperty(navigator, "platform", platformProperty);
+    }
+  });
+
   it("matches modifiers exactly", () => {
     const close = vi.fn();
     render(<Host map={{ "mod+w": close }} />);

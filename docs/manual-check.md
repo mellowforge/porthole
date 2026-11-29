@@ -237,3 +237,11 @@ Run `bash scripts/test-ssh.sh --manual` to keep a disposable bastion and databas
 3. Choose **Connect**, browse a table, and run a query. Open another window on the same connection, then close the first window and confirm queries still run in the second.
 4. Edit the profile, switch to an encrypted private key file, and connect. Leave **Remember in Keychain** off, reconnect, and verify the passphrase prompt reappears. Retry with it on, confirm the next connection opens without prompting, then use **Forget saved passphrase** and check that prompting resumes.
 5. Rotate the bastion’s host key. Confirm that testing and connecting stop at the warning. Enter the new fingerprint from the bastion’s administrator and retry. Remove the test connection and verify its saved SSH passphrase is gone from Keychain.
+
+
+## Internal Windows and Linux packages
+
+- On Windows 11 x64, run the unsigned installer as a standard user. Record any installer warning, verify WebView2 starts, launch Porthole from Start, and uninstall. On clean Ubuntu 22.04 and Debian 12 desktops, use `apt` to install the amd64 package, launch it from the desktop entry, and uninstall it.
+- Open a disposable SQLite file whose path includes spaces and Unicode. Edit and export rows, reconnect after restart, and check Ctrl shortcuts, new windows, native dialogs, and live Light and Dark switching. Confirm pending edits and query drafts survive appearance changes.
+- Connect to the disposable database fixtures. Save a test password and an SSH key passphrase, restart, reconnect, and then forget both. Repeat with a locked or unavailable credential store and confirm Porthole reports the error. Use Windows OpenSSH Agent on Windows and a session agent on Linux. Confirm private-key authentication and host-key verification still work. On Windows, confirm PostgreSQL through SSH accepts a trusted CA with `verify-ca` and explicitly rejects `verify-full`.
+- Check that read-only connections reject writes and that canceling a Production confirmation leaves the fixture untouched. Confirm stored profile JSON contains no password or passphrase. Reinstall to verify app data survives, and repeat after the first internal upgrade is available.

@@ -1,3 +1,4 @@
+import { isMac } from "../platform";
 import { useRef, useState } from "react";
 import * as api from "../api/tauri";
 import type { ConnectionProfile, DbKind, Environment, NetworkProfile, ProfileBase, SshAttempt, SslMode } from "../api/types";
@@ -324,7 +325,7 @@ export function ConnectionForm({ initial, onSaved, onDeleted }: Props) {
               <input
                 type="password"
                 value={password}
-                placeholder={isSaved ? "Stored in Keychain" : ""}
+                placeholder={isSaved ? (isMac() ? "Stored in Keychain" : "Stored in credential store") : ""}
                 onChange={(e) => {
                   setPassword(e.target.value);
                   setPasswordTouched(true);

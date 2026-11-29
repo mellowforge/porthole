@@ -1,4 +1,5 @@
 import { useEffect, useRef } from "react";
+import { isMac } from "../platform";
 
 const MODIFIERS = ["mod", "ctrl", "alt", "shift"] as const;
 /**
@@ -25,7 +26,9 @@ function normalize(combo: string): string {
 }
 
 function eventCombo(e: KeyboardEvent): string {
-  const pressed = { mod: e.metaKey, ctrl: e.ctrlKey, alt: e.altKey, shift: e.shiftKey };
+  const mac = isMac();
+  if (!mac && e.metaKey) return "";
+  const pressed = { mod: mac ? e.metaKey : e.ctrlKey, ctrl: mac && e.ctrlKey, alt: e.altKey, shift: e.shiftKey };
   return [...MODIFIERS.filter((m) => pressed[m]), e.key.toLowerCase()].join("+");
 }
 
@@ -41,6 +44,10 @@ function isTyping(target: EventTarget | null): boolean {
 /** The live maps of every mounted `useShortcuts` call. */
 const liveMaps = new Set<{ current: Record<string, () => unknown> }>();
 
+export function matchesShortcut(event: KeyboardEvent, combo: string): boolean {
+  return eventCombo(event) === normalize(combo);
+}
+
 /** True when some mounted `useShortcuts` map has a key whose combo equals the event's. */
 export function isRegisteredShortcut(e: KeyboardEvent): boolean {
   const combo = eventCombo(e);
@@ -49,7 +56,7 @@ export function isRegisteredShortcut(e: KeyboardEvent): boolean {
 }
 
 /**
- * Keys like 'mod+n', 'mod+enter', 'mod+shift+enter'; `mod` is the Command (meta) key.
+ * Keys like 'mod+n', 'mod+enter', 'mod+shift+enter'; `mod` is Command on macOS and Ctrl on Windows and Linux.
  * Modifiers must match exactly. While focus is in an input or textarea only
  * the ALLOWED_WHILE_TYPING combos fire. A handler returning `false` did not handle the event: it is
  * not prevented, so other listeners still see it. Any other return value (including undefined) counts
