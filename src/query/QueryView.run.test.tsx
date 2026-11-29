@@ -1,4 +1,4 @@
-import { act, fireEvent, render, screen, within } from "@testing-library/react";
+import { act, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 vi.mock("../api/tauri", () => ({
@@ -375,6 +375,8 @@ describe("QueryView running", () => {
     };
     runMock.mockImplementation(async (_id, _req, onEvent) => (onEvent(fin(trunc)), completed(1)));
     mount(tab({ sql: "select * from t where id > :id", params: { id: "7" }, schema: "audit" }));
+    // Let the editor's mount analysis finish before measuring Fetch all.
+    await waitFor(() => expect(api.analyzeSql).toHaveBeenCalledWith(trunc.sql));
     await act(async () => clickRun());
     act(() => useApp.getState().updateQueryTab("q1", { params: { id: "99" }, schema: "public" }));
     vi.mocked(api.analyzeSql).mockClear();
