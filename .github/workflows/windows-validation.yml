@@ -18,7 +18,12 @@ permissions:
 
 jobs:
   windows-x64:
+    name: Windows x64 (${{ matrix.task }})
     runs-on: windows-2025
+    strategy:
+      fail-fast: false
+      matrix:
+        task: [tests, installer]
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-node@v4
@@ -29,20 +34,24 @@ jobs:
       - name: Install locked dependencies
         run: npm ci
       - name: Frontend tests and type checks
+        if: matrix.task == 'tests'
         shell: bash
         run: |
           npm test
           npx tsc --noEmit
           npx tsc -p tsconfig.node.json --noEmit
       - name: Rust unit tests and Windows Credential Manager
+        if: matrix.task == 'tests'
         shell: bash
         working-directory: src-tauri
         run: |
           cargo +stable test --locked --lib
           cargo +stable test --locked --lib keychain_roundtrip -- --ignored
       - name: Build the unsigned NSIS installer
+        if: matrix.task == 'installer'
         run: npm run tauri build -- --target x86_64-pc-windows-msvc --bundles nsis --no-sign -- --locked
       - name: Smoke-test installation and launch
+        if: matrix.task == 'installer'
         run: |
           $installer = Get-ChildItem src-tauri/target/x86_64-pc-windows-msvc/release/bundle/nsis/*-setup.exe
           if (@($installer).Count -ne 1) { throw 'Expected exactly one NSIS installer' }
