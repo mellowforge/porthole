@@ -2,7 +2,8 @@ import { Compartment, EditorState } from "@codemirror/state";
 import { EditorView } from "@codemirror/view";
 import { useEffect, useRef, type MutableRefObject } from "react";
 import type { DbKind, RunTarget, SqlAnalysis } from "../api/types";
-import { baseExtensions, handlerKeymap, setSpans, sqlCompartmentConfig } from "./editorExtensions";
+import { useDarkAppearance } from "../hooks/useDarkAppearance";
+import { baseExtensions, darkEditorTheme, handlerKeymap, setSpans, sqlCompartmentConfig } from "./editorExtensions";
 
 export interface SqlEditorProps {
   value: string;
@@ -29,6 +30,9 @@ export function SqlEditor(props: SqlEditorProps) {
   const host = useRef<HTMLDivElement>(null);
   const viewRef = useRef<EditorView | null>(null);
   const language = useRef(new Compartment());
+  const appearance = useRef(new Compartment());
+  const dark = useDarkAppearance();
+  const initialDark = useRef(dark);
   // Handlers are read through a ref so the editor is created once.
   const latest = useRef(props);
   latest.current = props;
@@ -47,6 +51,7 @@ export function SqlEditor(props: SqlEditorProps) {
           }),
           language.current.of(sqlCompartmentConfig(latest.current.completion, latest.current.defaultSchema, latest.current.kind, latest.current.serverVersion, latest.current.fields)),
           baseExtensions,
+          appearance.current.of(initialDark.current ? darkEditorTheme : []),
           EditorView.updateListener.of((u) => {
             if (u.docChanged) latest.current.onChange(u.state.doc.toString());
           }),
@@ -62,6 +67,13 @@ export function SqlEditor(props: SqlEditorProps) {
       if (latest.current.editorRef) latest.current.editorRef.current = null;
     };
   }, []);
+
+  useEffect(() => {
+    const view = viewRef.current;
+    if (view && view.state.facet(EditorView.darkTheme) !== dark) {
+      view.dispatch({ effects: appearance.current.reconfigure(dark ? darkEditorTheme : []) });
+    }
+  }, [dark]);
 
   // External changes to the text (not our own edits echoed back).
   useEffect(() => {

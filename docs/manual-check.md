@@ -1,6 +1,6 @@
 # Manual check
 
-A walk through the app by hand, against the test databases. It covers what the automated tests can't: the real window, menus, dialogs and the Keychain. Steps are numbered once from 1 to 134, and later steps refer back to earlier ones by number. Run the commands from the repository root.
+A walk through the app by hand, against the test databases. It covers what the automated tests can't: the real window, menus, dialogs and the Keychain. Steps are numbered once from 1 to 137, and later steps refer back to earlier ones by number. Run the commands from the repository root.
 
 ## Setup
 
@@ -204,6 +204,12 @@ sqlite3 ~/porthole-fx.sqlite < src-tauri/tests/fixtures/manual/manual_sqlite.sql
 ## Crash recovery
 
 134. Edit two cells in a table, wait a second, then force-quit the app (`kill -9` the process) and reopen it → the edits are back with `Unsaved changes from your last session were restored in “…”. Check them before saving.` Save works. Then edit again, quit with ⌘Q, choose Discard, and reopen → no edits come back. If a crash cuts off a save, the edits come back marked uncertain: saving again shows the SQL and asks first. Edits that can't be restored show `Some unsaved changes from your last session couldn't be restored.`
+
+## System appearance
+
+135. In System Settings → Appearance, choose Dark, then launch Porthole. Check the Connections screen, connection form, and menus. Switch to Light while the window is open, then relaunch and check the light appearance. Repeat the appearance checks in `npm run dev` with `/?mock`.
+136. With a query and a table open, edit a row and mark another for deletion without saving. Switch the system appearance both ways. Check the editor's syntax, selection, completion, and results. Check the table's selected cells, pending and deleted rows, and cell editor. Verify the query and pending edits survive the switch.
+137. Open a second window with ⇧⌘N and switch appearance with both windows open. Check that both update and that a newly opened window matches the system. Check the leave dialog and a Production write confirmation in Dark appearance. Cancel the write.
 
 ## Notes
 

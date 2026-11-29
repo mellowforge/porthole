@@ -15,6 +15,7 @@ import type {
 import "@glideapps/glide-data-grid/dist/index.css";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import type { SortSpec } from "../api/types";
+import { useDarkAppearance } from "../hooks/useDarkAppearance";
 import { cellView, type EditColors, type RowState, rowThemeFor, shouldRecordEdit } from "./editModel";
 import { nullCellTheme, toGridCell } from "./gridModel";
 
@@ -92,9 +93,20 @@ function gridTheme(): Partial<Theme> {
     textMedium: cssVar("--text-2", "#6e6e73"),
     textLight: cssVar("--muted", "#a1a1a6"),
     textHeader: cssVar("--text", "#1c1c1e"),
-    textHeaderSelected: "#ffffff",
+    textHeaderSelected: cssVar("--grid-header-selected-text", "#ffffff"),
+    textGroupHeader: cssVar("--text", "#1c1c1e"),
+    textBubble: cssVar("--text", "#313139"),
+    bgIconHeader: cssVar("--text-2", "#737383"),
+    fgIconHeader: cssVar("--grid-header-selected-text", "#ffffff"),
     accentColor: cssVar("--text-2", "#6e6e73"),
-    accentLight: "rgba(110, 110, 115, 0.12)",
+    accentFg: cssVar("--grid-header-selected-text", "#ffffff"),
+    accentLight: cssVar("--grid-selection", "rgba(110, 110, 115, 0.12)"),
+    bgCell: cssVar("--surface", "#ffffff"),
+    bgCellMedium: cssVar("--grid-cell-medium", "#fafafb"),
+    bgBubble: cssVar("--grid-bubble", "#ededf3"),
+    bgBubbleSelected: cssVar("--surface", "#ffffff"),
+    bgSearchResult: cssVar("--grid-search-result", "#fff9e3"),
+    linkColor: cssVar("--grid-link", "#353fb5"),
     bgHeader: cssVar("--grid-header", "#fafafc"),
     bgHeaderHasFocus: cssVar("--hover", "#f2f2f7"),
     bgHeaderHovered: cssVar("--hover", "#f2f2f7"),
@@ -140,9 +152,9 @@ export function DataGrid({
 }: DataGridProps) {
   const [widths, setWidths] = useState<Record<string, number>>({});
   const [note, setNote] = useState<{ text: string; x: number; y: number } | null>(null);
-  const muted = useMemo(mutedColor, []);
-  const colors = useMemo(editColors, []);
-  const theme = useMemo(gridTheme, []);
+  const dark = useDarkAppearance();
+  // The canvas needs resolved colors, so sample the media-dependent CSS tokens on each appearance change.
+  const { colors, theme } = useMemo(() => ({ colors: editColors(), theme: gridTheme() }), [dark]);
   const drawHeader = useMemo(() => headerDrawer(columns, sort), [columns, sort]);
   const ref = useRef<DataEditorRef>(null);
   // Editable grids use Glide's row markers (clickable, so whole rows can be selected and deleted);
@@ -188,7 +200,7 @@ export function DataGrid({
           displayData: n,
           allowOverlay: false,
           readonly: true,
-          themeOverride: { textDark: muted, baseFontStyle: "11px" },
+          themeOverride: { textDark: colors.muted, baseFontStyle: "11px" },
         };
       }
       const cell = toGridCell(rows[row]?.[col - 1] ?? null);
@@ -198,10 +210,10 @@ export function DataGrid({
         displayData: cell.displayData,
         allowOverlay: true,
         readonly: true,
-        themeOverride: cell.isNull ? nullCellTheme(muted) : undefined,
+        themeOverride: cell.isNull ? nullCellTheme(colors.muted) : undefined,
       };
     },
-    [rows, rowOffset, muted, editable, colors],
+    [rows, rowOffset, editable, colors],
   );
 
   const getRowThemeOverride = useCallback(

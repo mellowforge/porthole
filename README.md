@@ -34,6 +34,7 @@ Notes:
 
 ## Features
 
+- **System appearance.** Porthole follows the Light or Dark setting in macOS System Settings → Appearance and updates open windows when it changes.
 - **Environment tags.** Tag a connection Local, Staging or Production. A Production connection asks for confirmation before it writes, both when you save edits and when you run a query that looks like it changes data.
 - **Read-only mode.** A per-connection setting. MongoDB has no read-only sessions, so there Porthole blocks writes itself.
 - **SSL/TLS.** From `disable` up to `verify-full` for server connections.
