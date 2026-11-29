@@ -100,6 +100,12 @@ The window, menus, dialogs and Keychain are checked by hand. See [docs/manual-ch
 - Connection profiles, saved queries, history and open tabs: `~/Library/Application Support/io.github.mellowforge.porthole/app.db` (SQLite)
 - Passwords: macOS Keychain, service `io.github.mellowforge.porthole`, account `connection:{id}`. Passwords are never written to `app.db`.
 
+## Feature delivery
+
+1. Implement the feature on a branch. Update the relevant user and contributor docs and manual checks in the same PR. Bump the release version consistently in the npm manifest and lockfile, Cargo manifest and lockfile, and Tauri config.
+2. Run the checks above and the relevant steps in the [manual checklist](docs/manual-check.md). Push the branch and open a PR against `main` with the feature summary, verification results, and intended release version.
+3. After the PR merges, a maintainer builds and publishes a signed, notarized macOS release from the merge commit on the release Mac. When explicitly asked to handle the release, Codex watches for the PR to merge and runs the same steps on that Mac.
+
 ## Releasing (maintainers)
 
 `scripts/release.sh` builds the signed, notarized universal app:
@@ -142,6 +148,12 @@ scripts/audit-public.sh
 ```
 
 It fails if a tracked file holds credentials, key files or personal home folders. It also applies any extra patterns from the optional, git-ignored file named in the script.
+
+### Build and publish a merged feature
+
+1. Fetch `origin/main`. Confirm the PR is merged and its merge commit is reachable from `origin/main`. Use a clean checkout of that exact commit. Read the version from `src-tauri/tauri.conf.json` and confirm the matching `v<version>` tag is available on GitHub. If a tag or draft already exists from a previous attempt, confirm the tag points to the same commit before resuming.
+2. Install the locked frontend dependencies with `npm ci`, run `scripts/audit-public.sh`, then run `scripts/release.sh` with notarization enabled. The script verifies both architecture slices, the signatures, the notarization staples, and the DMG with Gatekeeper. From `release/<version>/`, run `shasum -a 256 -c SHA256SUMS.txt`. Mount the DMG, copy the app out, and launch it to smoke-test the packaged build.
+3. Create a draft GitHub release for `v<version>` with the verified commit SHA as the target and notes describing the changes since the previous release. Upload `Porthole_<version>_universal.dmg` and `SHA256SUMS.txt`. Confirm both assets are present, then publish the draft. Verify the public release, the tag's commit, and the downloadable assets.
 
 Before publishing the repository, also check its history:
 

@@ -1,4 +1,5 @@
 import { act, render } from "@testing-library/react";
+import { undo } from "@codemirror/commands";
 import { EditorView } from "@codemirror/view";
 import { completionStatus, startCompletion } from "@codemirror/autocomplete";
 import { PostgreSQL, SQLite } from "@codemirror/lang-sql";
@@ -7,6 +8,7 @@ import { useRef } from "react";
 import { describe, expect, it, vi } from "vitest";
 import type { RunTarget, SqlAnalysis } from "../api/types";
 import { useShortcuts } from "../hooks/useShortcuts";
+import { mockSystemAppearance } from "../test/mockSystemAppearance";
 import { SqlEditor } from "./SqlEditor";
 
 const analysis: SqlAnalysis = {
@@ -58,6 +60,25 @@ const press = (v: EditorView, init: KeyboardEventInit) => {
 };
 
 describe("SqlEditor", () => {
+  it("follows system appearance without losing the document, selection, or undo history", () => {
+    const system = mockSystemAppearance(true);
+    try {
+      const { view } = setup({ value: "select 1", analysis: null });
+      const editor = view();
+      expect(editor.state.facet(EditorView.darkTheme)).toBe(true);
+      act(() => editor.dispatch({ changes: { from: 8, insert: ";" }, selection: { anchor: 9 } }));
+      act(() => system.setDark(false));
+      expect(view()).toBe(editor);
+      expect(editor.state.facet(EditorView.darkTheme)).toBe(false);
+      expect(editor.state.doc.toString()).toBe("select 1;");
+      expect(editor.state.selection.main.anchor).toBe(9);
+      act(() => { undo(editor); });
+      expect(editor.state.doc.toString()).toBe("select 1");
+    } finally {
+      system.restore();
+    }
+  });
+
   it("typing calls onChange", () => {
     const { fns, view } = setup({ value: "" });
     act(() => view().dispatch({ changes: { from: 0, insert: "x" }, userEvent: "input.type" }));

@@ -20,6 +20,7 @@ vi.mock("@glideapps/glide-data-grid", async (importOriginal) => {
   };
 });
 
+import { mockSystemAppearance } from "../test/mockSystemAppearance";
 import { DataGrid, type DataGridProps } from "./DataGrid";
 
 const scrollTo = vi.fn();
@@ -55,6 +56,31 @@ beforeEach(() => {
 });
 
 describe("DataGrid editing", () => {
+  it("refreshes canvas and pending edit colors on a system appearance change", () => {
+    const system = mockSystemAppearance();
+    const root = document.documentElement.style;
+    root.setProperty("--surface", "#ffffff");
+    root.setProperty("--pending-bg", "#fef3c7");
+    try {
+      const ed = editable({ cellValue: () => ({ value: "team", edited: true }) });
+      render(<DataGrid columns={columns} rows={rows} rowOffset={0} editable={ed} />);
+      expect(h.props.theme?.bgCell).toBe("#ffffff");
+      expect(cell(1, 0).themeOverride?.bgCell).toBe("#fef3c7");
+      act(() => {
+        root.setProperty("--surface", "#1c1c1e");
+        root.setProperty("--pending-bg", "#473712");
+        system.setDark(true);
+      });
+      expect(h.props.theme?.bgCell).toBe("#1c1c1e");
+      expect(cell(1, 0).data).toBe("team");
+      expect(cell(1, 0).themeOverride?.bgCell).toBe("#473712");
+    } finally {
+      root.removeProperty("--surface");
+      root.removeProperty("--pending-bg");
+      system.restore();
+    }
+  });
+
   it("read-only grid keeps the row-number column and readonly cells", () => {
     render(<DataGrid columns={columns} rows={rows} rowOffset={0} />);
     expect(h.props.columns).toHaveLength(3);

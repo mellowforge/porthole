@@ -83,17 +83,27 @@ const highlight = HighlightStyle.define([
 ]);
 
 const theme = EditorView.theme({
-  "&": { height: "100%", fontSize: "13px", backgroundColor: "#fff" },
+  "&": { height: "100%", fontSize: "13px", backgroundColor: "var(--surface)" },
   "&.cm-focused": { outline: "none" },
   ".cm-scroller": { fontFamily: "var(--font-mono)", lineHeight: "20.8px" },
   ".cm-content": { padding: "12px 0" },
   ".cm-line": { padding: "0 16px 0 14px" },
-  ".cm-gutters": { backgroundColor: "#fff", color: "var(--muted)", border: "none", fontSize: "11px" },
+  ".cm-gutters": { backgroundColor: "var(--surface)", color: "var(--muted)", border: "none", fontSize: "11px" },
   ".cm-lineNumbers .cm-gutterElement": { padding: "0 10px 0 16px" },
   ".cm-current-statement": { backgroundColor: "var(--statement-bg)" },
   ".cm-activeLine": { backgroundColor: "transparent" },
-  ".cm-tooltip": { fontFamily: "var(--font-mono)", fontSize: "12px" },
+  ".cm-tooltip": {
+    fontFamily: "var(--font-mono)",
+    fontSize: "12px",
+    backgroundColor: "var(--toolbar)",
+    borderColor: "var(--border-strong)",
+  },
+  ".cm-panels": { backgroundColor: "var(--toolbar)", color: "var(--text)" },
+  ".cm-searchMatch": { backgroundColor: "var(--pending-bg)" },
+  ".cm-searchMatch.cm-searchMatch-selected": { backgroundColor: "var(--grid-search-result)" },
 });
+
+export const darkEditorTheme = EditorView.theme({}, { dark: true });
 
 /** The editor's SQL dialect: SQLite's, MySQL's or MariaDB's (by the server's version) for those connections, PostgreSQL's otherwise. */
 // mongodb's tabs use `javascript()` (see `sqlCompartmentConfig`); its PostgreSQL entry is never reached.

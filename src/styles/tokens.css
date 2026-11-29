@@ -1,4 +1,23 @@
 :root {
+  color-scheme: light dark;
+  --surface: #ffffff;
+  --surface-2: #f6f7f9;
+  --accent-fill: #2f6bff;
+  --danger-fill: #d92d20;
+  --danger-bg: #fdecea;
+  --statement-mark-text: #ffffff;
+  --pending-border: #f3dc8a;
+  --pending-indicator: #f59e0b;
+  --hover-subtle: rgba(0, 0, 0, 0.03);
+  --hover-control: rgba(0, 0, 0, 0.04);
+  --hover-button: rgba(0, 0, 0, 0.05);
+  --hover-strong: rgba(0, 0, 0, 0.06);
+  --grid-header-selected-text: #ffffff;
+  --grid-selection: rgba(110, 110, 115, 0.12);
+  --grid-cell-medium: #fafafb;
+  --grid-bubble: #ededf3;
+  --grid-search-result: #fff9e3;
+  --grid-link: #353fb5;
   --text: #1c1c1e;
   --text-2: #6e6e73;
   --muted: #a1a1a6;
@@ -39,8 +58,67 @@
   --font-mono: ui-monospace, "SF Mono", "JetBrains Mono", monospace;
 }
 
+@media (prefers-color-scheme: dark) {
+  :root {
+    --surface: #1c1c1e;
+    --surface-2: #232326;
+    --text: #ededf0;
+    --text-2: #acacb4;
+    --muted: #9999a3;
+    --kbd: #a1a1ab;
+    --border: #38383e;
+    --border-strong: #62626e;
+    --sidebar: #242427;
+    --toolbar: #29292d;
+    --selected: #3b3b45;
+    --badge: #37373e;
+    --badge-text: #d8d8df;
+    --track: #303036;
+    --grid-header: #27272b;
+    --grid-line: #333338;
+    --hover: #323239;
+    --hover-subtle: rgba(255, 255, 255, 0.05);
+    --hover-control: rgba(255, 255, 255, 0.06);
+    --hover-button: rgba(255, 255, 255, 0.08);
+    --hover-strong: rgba(255, 255, 255, 0.10);
+    --accent: #8eafff;
+    --accent-fill: #2856ca;
+    --ok: #50d576;
+    --ok-text: #83e29c;
+    --ok-bg: #203b2a;
+    --danger: #ff8c81;
+    --danger-fill: #b5332b;
+    --danger-bg: #42272a;
+    --statement-mark-text: #1c1c1e;
+    --pending-bg: #473712;
+    --pending-border: #735718;
+    --pending-indicator: #fbbf4d;
+    --deleted-bg: #422729;
+    --env-local: #a1a1ab;
+    --env-staging: #fbbf4d;
+    --env-production: #ff776e;
+    --grid-header-selected-text: #1c1c1e;
+    --grid-selection: rgba(172, 172, 180, 0.18);
+    --grid-cell-medium: #232326;
+    --grid-bubble: #37373e;
+    --grid-search-result: #604820;
+    --grid-link: #8eafff;
+    --statement-bg: rgba(142, 175, 255, 0.10);
+    --syntax-keyword: #c9a9ff;
+    --syntax-string: #fbb88c;
+    --syntax-number: #81d7e8;
+    --syntax-function: #81d7e8;
+    --shadow-raised: 0 1px 2px rgba(0, 0, 0, 0.30);
+  }
+
+  .side-icon, .tab-icon, .filter-icon {
+    filter: brightness(1.45);
+  }
+}
+
 body {
   margin: 0;
+  background: var(--surface);
   color: var(--text);
   font-family: var(--font-ui);
   font-size: 13px;
