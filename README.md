@@ -51,10 +51,19 @@ Notes:
 
 ## Install
 
-1. Download the latest `Porthole_*_universal.dmg` from [Releases](https://github.com/mellowforge/porthole/releases/latest).
+### macOS (stable)
+
+1. Download `Porthole_1.3.0_universal.dmg` from the [Porthole 1.3.0 stable release](https://github.com/mellowforge/porthole/releases/tag/v1.3.0).
 2. Open it and drag Porthole to Applications.
 
 Porthole needs macOS 13.3 or later. The build is universal (Apple Silicon and Intel), signed and notarized.
+
+### Windows and Linux (testing only)
+
+The [Porthole 1.3.0 prerelease](https://github.com/mellowforge/porthole/releases/tag/v1.3.0-testing) includes checksums for both downloads.
+
+- [Windows x64 installer (unsigned, testing only)](https://github.com/mellowforge/porthole/releases/download/v1.3.0-testing/Porthole_1.3.0_x64-setup.exe)
+- [Linux amd64 `.deb` (testing only)](https://github.com/mellowforge/porthole/releases/download/v1.3.0-testing/Porthole_1.3.0_amd64.deb)
 
 ## Where your data lives
 
