@@ -1,3 +1,4 @@
+import { isMac } from "../platform";
 import { useState } from "react";
 import type { SshAttempt, SshConfig } from "../api/types";
 import { Button } from "../components/Button";
@@ -97,7 +98,7 @@ export function SshPrompt({ challenge, canRemember, onRetry, onCancel }: PromptP
           onChange={(e) => setInput(e.target.value)} /></label>
         {canRemember && <label className="conn-check">
           <input type="checkbox" checked={remember} onChange={(e) => setRemember(e.target.checked)} />
-          Remember in Keychain
+          {isMac() ? "Remember in Keychain" : "Remember passphrase"}
         </label>}
       </>}
       <div className="conn-ssh-actions">

@@ -100,6 +100,33 @@ The window, menus, dialogs and Keychain are checked by hand. See [docs/manual-ch
 - Connection profiles, saved queries, history and open tabs: `~/Library/Application Support/io.github.mellowforge.porthole/app.db` (SQLite)
 - Passwords: macOS Keychain, service `io.github.mellowforge.porthole`, account `connection:{id}`. Passwords are never written to `app.db`.
 
+## Internal Windows and Linux builds
+
+Build from a clean checkout with Node 22 or newer and stable Rust. Keep the initial packages on local build hosts or in restricted storage. Record the commit and SHA-256 with each installer.
+
+On Windows 11 x64, install the MSVC C++ Build Tools, Windows SDK, and the Rust MSVC x64 target. Build the unsigned per-user installer:
+
+```powershell
+npm ci
+npm run tauri build -- --target x86_64-pc-windows-msvc --bundles nsis --no-sign -- --locked
+Get-FileHash src-tauri/target/x86_64-pc-windows-msvc/release/bundle/nsis/*-setup.exe
+```
+
+The installer uses the system WebView2 runtime and can download its bootstrapper on connected machines. Windows saves credentials in Credential Manager. SSH agent authentication uses the Windows OpenSSH Authentication Agent service. PostgreSQL through SSH on Windows supports TLS through `verify-ca`. It rejects `verify-full` before connecting because the loopback transport cannot verify the original database hostname. Direct PostgreSQL connections still support `verify-full`.
+
+On Ubuntu 22.04 amd64, install the Tauri build dependencies and the D-Bus headers:
+
+```sh
+sudo apt install build-essential pkg-config libwebkit2gtk-4.1-dev libgtk-3-dev libxdo-dev libssl-dev libayatana-appindicator3-dev librsvg2-dev libdbus-1-dev
+npm ci
+npm run tauri build -- --target x86_64-unknown-linux-gnu --bundles deb -- --locked
+sha256sum src-tauri/target/x86_64-unknown-linux-gnu/release/bundle/deb/*.deb
+```
+
+Linux saves credentials using the desktop Secret Service. GNOME Keyring is one provider. Unlock the keyring in the same desktop session as Porthole before testing saved credentials. Install the package with `sudo apt install ./<package>.deb` to resolve the runtime dependencies.
+
+Use the [internal desktop checks](docs/manual-check.md#internal-windows-and-linux-packages) for acceptance. The pull request workflow validates Windows in a disposable runner and leaves the installer there.
+
 ## Feature delivery
 
 1. Implement the feature on a branch. Update the relevant user and contributor docs and manual checks in the same PR. Bump the release version consistently in the npm manifest and lockfile, Cargo manifest and lockfile, and Tauri config.

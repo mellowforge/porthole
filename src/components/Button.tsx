@@ -1,3 +1,5 @@
+import { shortcutLabel } from "../platform";
+
 export interface ButtonProps {
   variant: "primary" | "secondary" | "ghost";
   label: string;
@@ -23,7 +25,7 @@ export function Button({ variant, label, shortcut, onClick, disabled, title, dan
     >
       {icon && <img className="btn-icon" src={icon} alt="" />}
       <span>{label}</span>
-      {shortcut && <kbd>{shortcut}</kbd>}
+      {shortcut && <kbd>{shortcutLabel(shortcut)}</kbd>}
     </button>
   );
 }

@@ -1,6 +1,6 @@
 [package]
 name = "porthole"
-version = "1.2.0"
+version = "1.3.0"
 description = "A fast, native desktop client for PostgreSQL, MySQL, MariaDB, SQLite and MongoDB."
 license = "MIT"
 repository = "https://github.com/mellowforge/porthole"
@@ -30,7 +30,6 @@ async-trait = "0.1.92"
 thiserror = "2.0.21"
 uuid = { version = "1.29.0", features = ["v4", "serde"] }
 sqlx = { version = "0.9", features = ["runtime-tokio", "tls-rustls-ring-native-roots", "postgres", "sqlite", "macros", "migrate"] }
-keyring = { version = "3", features = ["apple-native"] }
 tokio-postgres = "0.7"
 futures-util = "0.3"
 bytes = "1"
@@ -56,6 +55,13 @@ strip = true
 [dev-dependencies]
 url = "2"
 
+[target.'cfg(target_os = "windows")'.dependencies]
+keyring = { version = "3", features = ["windows-native"] }
+
+[target.'cfg(target_os = "linux")'.dependencies]
+keyring = { version = "3", features = ["sync-secret-service", "crypto-rust"] }
+
 [target.'cfg(target_os = "macos")'.dependencies]
+keyring = { version = "3", features = ["apple-native"] }
 # Same version Tauri/tao already link; used to answer applicationShouldTerminate (Dock ▸ Quit).
 objc2 = "0.6"

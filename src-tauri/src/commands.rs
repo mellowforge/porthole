@@ -38,6 +38,20 @@ pub fn apply_password(secrets: &dyn SecretStore, id: &str, password: Option<Stri
     }
 }
 
+fn connection_password(
+    secrets: &dyn SecretStore,
+    profile: &ConnectionProfile,
+    supplied: Option<String>,
+) -> AppResult<Option<String>> {
+    if matches!(profile.transport, Transport::File { .. }) {
+        return Ok(None);
+    }
+    match supplied {
+        Some(password) => Ok(Some(password)),
+        None => secrets.get(&password_key(&profile.id)),
+    }
+}
+
 /// Saves the profile and applies the password change. If a new profile's
 /// password cannot be stored, the just-inserted row is removed again.
 pub async fn save_profile(
@@ -203,10 +217,7 @@ pub(crate) async fn test_connection(
         return Err(AppError::NotFound("The window was closed while testing the connection".into()));
     }
     let test = async {
-        let password = match password {
-            Some(p) => Some(p),
-            None => secrets.get(&password_key(&profile.id))?,
-        };
+        let password = connection_password(secrets.inner().as_ref(), &profile, password)?;
         let attempt = ssh_attempt.unwrap_or_default();
         let secrets = secrets.inner().as_ref();
         let ssh_secrets = window.state::<SshSecrets>();
@@ -239,7 +250,7 @@ pub(crate) async fn connect(
     let connect = async {
         let ssh_secrets = window.state::<SshSecrets>();
         let profile = db.get_connection(&id).await?;
-        let password = secrets.get(&password_key(&profile.id))?;
+        let password = connection_password(secrets.inner().as_ref(), &profile, None)?;
         let attempt = ssh_attempt.unwrap_or_default();
         let secrets = secrets.inner().as_ref();
         let driver = open_driver(&db, secrets, &ssh_secrets, &profile, password, &attempt).await?;
@@ -702,12 +713,12 @@ mod tests {
     use crate::error::AppError;
     use crate::secrets::MemoryStore;
 
-    /// A store whose writes always fail, like a locked Keychain.
+    /// An unavailable credential store.
     struct FailingStore;
 
     impl SecretStore for FailingStore {
         fn get(&self, _: &str) -> AppResult<Option<String>> {
-            Ok(None)
+            Err(AppError::Secret("keychain locked".into()))
         }
         fn set(&self, _: &str, _: &str) -> AppResult<()> {
             Err(AppError::Secret("keychain locked".into()))
@@ -879,6 +890,14 @@ mod tests {
             transport: Transport::File { file_path: path.into() },
             ..profile("s1")
         }
+    }
+
+    #[test]
+    fn sqlite_does_not_read_the_credential_store() {
+        let sqlite = file_profile("/tmp/test.sqlite");
+        assert_eq!(connection_password(&FailingStore, &sqlite, None).unwrap(), None);
+        let network = profile("network");
+        assert!(connection_password(&FailingStore, &network, None).is_err());
     }
 
     #[test]

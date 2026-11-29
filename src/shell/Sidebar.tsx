@@ -1,3 +1,4 @@
+import { shortcutLabel } from "../platform";
 import { useRef, useState } from "react";
 import type { ConnectionProfile, SavedQuery } from "../api/types";
 import queryIcon from "../assets/icons/query.svg";
@@ -106,7 +107,7 @@ export function Sidebar() {
           value={query}
           onChange={(e) => setQuery(e.target.value)}
         />
-        <kbd>⌘F</kbd>
+        <kbd>{shortcutLabel("⌘F")}</kbd>
       </div>
 
       <div className="side-schema-row">
@@ -124,7 +125,7 @@ export function Sidebar() {
           type="button"
           className="side-refresh"
           aria-label="Refresh"
-          title="Refresh (⌘R)"
+          title={`Refresh (${shortcutLabel("⌘R")})`}
           disabled={refreshing}
           onClick={refresh}
         >

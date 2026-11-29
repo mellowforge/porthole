@@ -9,7 +9,9 @@ use russh::keys::{
     agent::client::AgentClient,
 };
 use tokio::io::{AsyncRead, AsyncWrite};
-use tokio::net::{TcpListener, TcpStream, UnixListener};
+use tokio::net::{TcpListener, TcpStream};
+#[cfg(unix)]
+use tokio::net::UnixListener;
 use tokio::sync::oneshot;
 use tokio::task::{JoinHandle, JoinSet};
 use tokio::time::{Instant, timeout, timeout_at};
@@ -43,6 +45,12 @@ pub(crate) fn validate(profile: &ConnectionProfile) -> AppResult<()> {
         ));
     }
     let database = profile.network()?;
+    #[cfg(windows)]
+    if profile.kind == DbKind::Postgres && database.ssl_mode == crate::model::SslMode::VerifyFull {
+        return Err(error(
+            "PostgreSQL over SSH on Windows cannot verify the database hostname (verify-full).",
+        ));
+    }
     if ssh.host.trim().is_empty() || ssh.port == 0 || ssh.user.trim().is_empty() {
         return Err(error("Enter the SSH host, port and username."));
     }
@@ -151,9 +159,19 @@ async fn authenticate(
             }
         }
         SshAuth::Agent => {
+            #[cfg(unix)]
             let mut agent = AgentClient::connect_env().await.map_err(|_| {
                 error("Couldn't connect to the SSH agent. Check that SSH_AUTH_SOCK points to a running agent.")
             })?;
+            #[cfg(windows)]
+            let mut agent = timeout(
+                Duration::from_secs(2),
+                AgentClient::connect_named_pipe(r"\\.\pipe\openssh-ssh-agent"),
+            )
+            .await
+            .ok()
+            .and_then(Result::ok)
+            .ok_or_else(|| error("Couldn't connect to the Windows OpenSSH Authentication Agent. Start the service or choose a private key file."))?;
             if let Some(binding) = session.agent_session_binding() {
                 // Older agents do not implement OpenSSH's destination-binding extension.
                 let _ = agent.bind_session(binding, false).await;
@@ -260,6 +278,39 @@ impl Relay {
     }
 }
 
+// SQLx uses a private Unix socket for transport while keeping the database host for TLS.
+#[derive(Default)]
+struct PostgresSocket {
+    #[cfg(unix)]
+    listener: Option<(tempfile::TempDir, UnixListener)>,
+}
+
+impl PostgresSocket {
+    #[cfg(unix)]
+    fn open(port: u16) -> AppResult<Self> {
+        let dir = tempfile::Builder::new()
+            .prefix("porthole-ssh-")
+            .tempdir_in("/tmp")
+            .map_err(|cause| error(format!("Couldn't create a private SSH socket directory: {cause}")))?;
+        let listener = UnixListener::bind(dir.path().join(format!(".s.PGSQL.{port}")))
+            .map_err(|cause| error(format!("Couldn't open the private SSH socket: {cause}")))?;
+        Ok(Self { listener: Some((dir, listener)) })
+    }
+
+    #[cfg(unix)]
+    async fn accept(&self) -> std::io::Result<tokio::net::UnixStream> {
+        match &self.listener {
+            Some((_, listener)) => listener.accept().await.map(|(stream, _)| stream),
+            None => std::future::pending().await,
+        }
+    }
+
+    #[cfg(windows)]
+    async fn accept(&self) -> std::io::Result<TcpStream> {
+        std::future::pending().await
+    }
+}
+
 struct Worker {
     stop: oneshot::Sender<()>,
     task: JoinHandle<()>,
@@ -268,6 +319,7 @@ struct Worker {
 /// One listener per local driver transport, backed by a single authenticated SSH session.
 pub(crate) struct Tunnel {
     port: u16,
+    #[cfg(unix)]
     socket_dir: Option<PathBuf>,
     worker: Mutex<Option<Worker>>,
 }
@@ -367,25 +419,16 @@ impl Tunnel {
             .local_addr()
             .map_err(|cause| error(cause.to_string()))?
             .port();
-        // SQLx uses the Unix socket for transport while keeping the database host for TLS.
+        #[cfg(unix)]
         let local_socket = if profile.kind == DbKind::Postgres {
-            let dir = tempfile::Builder::new()
-                .prefix("porthole-ssh-")
-                .tempdir_in("/tmp")
-                .map_err(|cause| {
-                    error(format!(
-                        "Couldn't create a private SSH socket directory: {cause}"
-                    ))
-                })?;
-            let listener = UnixListener::bind(dir.path().join(format!(".s.PGSQL.{}", target.port)))
-                .map_err(|cause| error(format!("Couldn't open the private SSH socket: {cause}")))?;
-            Some((dir, listener))
+            PostgresSocket::open(target.port)?
         } else {
-            None
+            PostgresSocket::default()
         };
-        let socket_dir = local_socket
-            .as_ref()
-            .map(|(dir, _)| dir.path().to_path_buf());
+        #[cfg(windows)]
+        let local_socket = PostgresSocket::default();
+        #[cfg(unix)]
+        let socket_dir = local_socket.listener.as_ref().map(|(dir, _)| dir.path().to_path_buf());
         let relay = Arc::new(Relay {
             session: Arc::new(session),
             _socket: guard,
@@ -397,6 +440,7 @@ impl Tunnel {
         let task = tokio::spawn(relay_connections(relay, tcp, local_socket, first, shutdown));
         Ok(Self {
             port,
+            #[cfg(unix)]
             socket_dir,
             worker: Mutex::new(Some(Worker { stop, task })),
         })
@@ -406,6 +450,7 @@ impl Tunnel {
         SocketAddr::from((Ipv4Addr::LOCALHOST, self.port))
     }
 
+    #[cfg(unix)]
     pub(crate) fn postgres_socket_dir(&self) -> AppResult<&Path> {
         self.socket_dir
             .as_deref()
@@ -431,7 +476,7 @@ impl Tunnel {
 async fn relay_connections(
     relay: Arc<Relay>,
     tcp: TcpListener,
-    local_socket: Option<(tempfile::TempDir, UnixListener)>,
+    local_socket: PostgresSocket,
     first: Channel,
     mut shutdown: oneshot::Receiver<()>,
 ) {
@@ -454,13 +499,8 @@ async fn relay_connections(
                 Ok(_) => {},
                 Err(_) => break,
             },
-            result = async {
-                match &local_socket {
-                    Some((_, listener)) => listener.accept().await,
-                    None => std::future::pending().await,
-                }
-            } => match result {
-                Ok((stream, _)) if forwarding => relay.start(&mut connections, stream, &mut first),
+            result = local_socket.accept() => match result {
+                Ok(stream) if forwarding => relay.start(&mut connections, stream, &mut first),
                 Ok(_) => {},
                 Err(_) => break,
             },

@@ -123,11 +123,11 @@ pub fn run() {
         ])
         .build(tauri::generate_context!())
         .expect("error while building tauri application")
-        .run(|app, event| match event {
+        .run(|_app, event| match event {
             // Dock ▸ Quit, logout and restart ask before quitting, as ⌘Q does.
             #[cfg(target_os = "macos")]
             tauri::RunEvent::Ready => {
-                let app = app.clone();
+                let app = _app.clone();
                 macos_quit::install(move || {
                     if windows::quit_needs_no_prompt(&app) {
                         return macos_quit::Reply::Now;
@@ -141,8 +141,8 @@ pub fn run() {
             tauri::RunEvent::ExitRequested { code, api, .. } if windows::keeps_running(code) => api.prevent_exit(),
             // A Dock click with no window open opens one.
             #[cfg(target_os = "macos")]
-            tauri::RunEvent::Reopen { has_visible_windows: false, .. } if app.webview_windows().is_empty() => {
-                windows::open_in_background(app)
+            tauri::RunEvent::Reopen { has_visible_windows: false, .. } if _app.webview_windows().is_empty() => {
+                windows::open_in_background(_app)
             }
             _ => {}
         });

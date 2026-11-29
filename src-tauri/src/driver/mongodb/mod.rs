@@ -752,7 +752,11 @@ mod tests {
             n.port = 1;
         }
         match connect_mongodb(&p, None).await {
-            Err(e) => assert_eq!(e, AppError::Connection("Couldn't reach the MongoDB server at 127.0.0.1:1. Connection refused.".into())),
+            Err(AppError::Connection(message)) => {
+                // The OS and driver may omit or vary the socket error detail.
+                assert!(message.starts_with("Couldn't reach the MongoDB server at 127.0.0.1:1."), "{message}");
+            }
+            Err(error) => panic!("expected a connection error, got {error:?}"),
             Ok(_) => panic!("connected to a closed port"),
         }
     }

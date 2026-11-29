@@ -1,0 +1,75 @@
+name: Windows validation
+
+on:
+  pull_request:
+    paths:
+      - '.github/workflows/windows-validation.yml'
+      - 'index.html'
+      - 'package*.json'
+      - 'src/**'
+      - 'src-tauri/**'
+      - 'tsconfig*.json'
+      - 'vite.config.ts'
+      - 'vitest.setup.ts'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  windows-x64:
+    name: Windows x64 (${{ matrix.task }})
+    runs-on: windows-2025
+    strategy:
+      fail-fast: false
+      matrix:
+        task: [tests, installer]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+      - name: Install toolchain
+        run: rustup toolchain install stable --profile minimal --target x86_64-pc-windows-msvc
+      - name: Install locked dependencies
+        run: npm ci
+      - name: Frontend tests and type checks
+        if: matrix.task == 'tests'
+        shell: bash
+        run: |
+          npm test
+          npx tsc --noEmit
+          npx tsc -p tsconfig.node.json --noEmit
+      - name: Rust unit tests and Windows Credential Manager
+        if: matrix.task == 'tests'
+        shell: bash
+        working-directory: src-tauri
+        run: |
+          cargo +stable test --locked --lib
+          cargo +stable test --locked --lib keychain_roundtrip -- --ignored
+      - name: Build the unsigned NSIS installer
+        if: matrix.task == 'installer'
+        run: npm run tauri build -- --target x86_64-pc-windows-msvc --bundles nsis --no-sign -- --locked
+      - name: Smoke-test installation and launch
+        if: matrix.task == 'installer'
+        run: |
+          $installer = Get-ChildItem src-tauri/target/x86_64-pc-windows-msvc/release/bundle/nsis/*-setup.exe
+          if (@($installer).Count -ne 1) { throw 'Expected exactly one NSIS installer' }
+          $install = Join-Path $env:RUNNER_TEMP 'porthole-smoke'
+          $setup = Start-Process $installer.FullName -ArgumentList @('/S', "/D=$install") -Wait -PassThru
+          if ($setup.ExitCode -ne 0) { throw "Installer exited with $($setup.ExitCode)" }
+          $app = Start-Process (Join-Path $install 'porthole.exe') -PassThru
+          try {
+            $deadline = (Get-Date).AddSeconds(30)
+            do {
+              Start-Sleep -Seconds 1
+              $app.Refresh()
+              if ($app.HasExited) { throw "Porthole exited with $($app.ExitCode)" }
+            } while ($app.MainWindowHandle -eq 0 -and (Get-Date) -lt $deadline)
+            if ($app.MainWindowHandle -eq 0) { throw 'Porthole did not open a main window' }
+          } finally {
+            if (!$app.HasExited) { Stop-Process -Id $app.Id }
+          }
+          $uninstall = Start-Process (Join-Path $install 'uninstall.exe') -ArgumentList '/S' -Wait -PassThru
+          if ($uninstall.ExitCode -ne 0) { throw "Uninstaller exited with $($uninstall.ExitCode)" }
+          if (Test-Path (Join-Path $install 'porthole.exe')) { throw 'Porthole is still installed' }
