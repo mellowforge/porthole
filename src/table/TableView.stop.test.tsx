@@ -60,7 +60,9 @@ describe("TableView Stop", () => {
     render(<TableView tab={tab} />);
     await advance(1000);
     fireEvent.click(stopButton()!);
-    expect(cancelPage).toHaveBeenCalledWith(table);
+    const first = fetchPage.mock.calls[0][1];
+    expect(first).toEqual(expect.any(String));
+    expect(cancelPage).toHaveBeenCalledWith(table, first);
     expect(screen.getByText(STOPPED)).not.toBeNull();
     expect(stopButton()).toBeNull();
 
@@ -76,7 +78,21 @@ describe("TableView Stop", () => {
     expect(screen.getByTestId("grid")).not.toBeNull();
     expect(screen.queryByText(STOPPED)).toBeNull();
     expect(fetchPage).toHaveBeenCalledTimes(2);
-    expect(fetchPage).toHaveBeenLastCalledWith(req);
+    expect(fetchPage).toHaveBeenLastCalledWith(req, expect.any(String));
+    expect(fetchPage.mock.calls[1][1]).not.toBe(first);
+  });
+
+  it("gives two views of the same table different load IDs", async () => {
+    connectAs("postgres");
+    fetchPage.mockImplementation(() => new Promise(() => {}));
+    render(<><TableView tab={tab} /><TableView tab={{ ...tab, id: "reference" }} /></>);
+    await advance(1000);
+    const [source, reference] = fetchPage.mock.calls.map(([, id]) => id);
+    expect(reference).toEqual(expect.any(String));
+    expect(reference).not.toBe(source);
+    fireEvent.click(screen.getAllByRole("button", { name: "Stop" })[1]);
+    expect(cancelPage).toHaveBeenCalledWith(table, reference);
+    expect(screen.getAllByRole("button", { name: "Stop" })).toHaveLength(1);
   });
 
   it("no Stop on other kinds", async () => {

@@ -55,7 +55,7 @@ describe("TableView", () => {
     fetchPage.mockResolvedValue(page());
     render(<TableView tab={tab} />);
     await screen.findByText("2 rows x 2 cols");
-    expect(fetchPage).toHaveBeenCalledWith({ table, filter: null, sort: null, page: 0, pageSize: 100 });
+    expect(fetchPage).toHaveBeenCalledWith({ table, filter: null, sort: null, page: 0, pageSize: 100 }, expect.any(String));
     expect(screen.getByText("public · 1,284 rows · 2 columns")).not.toBeNull();
     expect(screen.getByText("12 ms")).not.toBeNull();
     expect(screen.getByText("Page 1 of 13")).not.toBeNull();
@@ -74,7 +74,7 @@ describe("TableView", () => {
       sort: null,
       page: 0,
       pageSize: 100,
-    });
+    }, expect.any(String));
     expect(screen.getByText("1 rows · filtered from 1,284")).not.toBeNull();
   });
 
@@ -140,7 +140,7 @@ describe("TableView", () => {
         sort: { column: "status", descending: false },
         page: 0,
         pageSize: 100,
-      }),
+      }, expect.any(String)),
     );
   });
 
@@ -181,7 +181,7 @@ describe("TableView", () => {
     fetchPage.mockResolvedValue(page({ total: { kind: "unknown" } }));
     await userEvent.click(next);
     await screen.findByText("Page 2");
-    expect(fetchPage).toHaveBeenLastCalledWith(expect.objectContaining({ page: 1 }));
+    expect(fetchPage).toHaveBeenLastCalledWith(expect.objectContaining({ page: 1 }), expect.any(String));
   });
 });
 
@@ -239,12 +239,12 @@ describe("TableView pager", () => {
     expect(prevButton().disabled).toBe(true);
     await userEvent.click(nextButton());
     await screen.findByText("Page 2 of 13");
-    expect(fetchPage).toHaveBeenLastCalledWith({ table, filter: null, sort: null, page: 1, pageSize: 100 });
+    expect(fetchPage).toHaveBeenLastCalledWith({ table, filter: null, sort: null, page: 1, pageSize: 100 }, expect.any(String));
     await userEvent.click(nextButton());
     await screen.findByText("Page 3 of 13");
     await userEvent.click(prevButton());
     await screen.findByText("Page 2 of 13");
-    expect(fetchPage).toHaveBeenLastCalledWith({ table, filter: null, sort: null, page: 1, pageSize: 100 });
+    expect(fetchPage).toHaveBeenLastCalledWith({ table, filter: null, sort: null, page: 1, pageSize: 100 }, expect.any(String));
     expect(prevButton().disabled).toBe(false);
   });
 
@@ -263,7 +263,7 @@ describe("TableView pager", () => {
         sort: { column: "status", descending: false },
         page: 0,
         pageSize: 100,
-      }),
+      }, expect.any(String)),
     );
     expect((screen.getByRole("textbox") as HTMLInputElement).value).toBe("status = 'a'");
   });
@@ -305,6 +305,7 @@ describe("TableView pager", () => {
     await waitFor(() =>
       expect(fetchPage).toHaveBeenLastCalledWith(
         expect.objectContaining({ sort: { column: "status", descending: false }, page: 0 }),
+        expect.any(String),
       ),
     );
     await userEvent.click(nextButton());
@@ -315,6 +316,6 @@ describe("TableView pager", () => {
       sort: { column: "status", descending: false },
       page: 1,
       pageSize: 100,
-    });
+    }, expect.any(String));
   });
 });

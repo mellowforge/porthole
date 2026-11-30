@@ -34,11 +34,18 @@ pub trait Driver: Send + Sync {
     async fn schema_tree(&self, schema: &str) -> AppResult<SchemaTree>;
     async fn table_structure(&self, table: &TableRef) -> AppResult<TableStructure>;
     async fn fetch_page(&self, req: &PageRequest) -> AppResult<TablePage>;
+    /// Drivers with cancellable page loads associate the optional caller ID with this fetch.
+    async fn fetch_page_scoped(&self, req: &PageRequest, _load_id: Option<&str>) -> AppResult<TablePage> {
+        self.fetch_page(req).await
+    }
     /// Stops this driver's page loads (`fetch_page`) running now on `table`: none sends another
     /// query, and the ones already sent are cancelled on the server. Returns how many loads it
     /// stopped (0: none was loading). Only Postgres can; the others have none to stop.
     async fn cancel_pages(&self, _table: &TableRef) -> AppResult<u32> {
         Ok(0)
+    }
+    async fn cancel_pages_scoped(&self, table: &TableRef, _load_id: Option<&str>) -> AppResult<u32> {
+        self.cancel_pages(table).await
     }
     /// Streams every row of the (filtered, sorted) table to `sink`, without a
     /// statement timeout and without collecting rows. A sink error stops the stream.

@@ -940,3 +940,61 @@ async fn foreign_keys_keep_custom_comparators_in_structure_only() {
         d.close().await;
     }).await;
 }
+
+#[tokio::test]
+async fn overlapping_page_loads_stop_by_id_or_by_table() {
+    use sqlx::Connection;
+    for_each_pg(|p, pw| async move {
+        let url = common::url(&p, &pw);
+        let d = std::sync::Arc::new(driver(&p, &pw).await);
+        common::exec(&url, "CREATE TABLE fx.locked_keys (id int PRIMARY KEY)").await;
+        let req = page_req("fx", "locked_keys", None, None, 0, 10);
+        let mut holder = sqlx::PgConnection::connect(&url).await.unwrap();
+        let mut watch = sqlx::PgConnection::connect(&url).await.unwrap();
+        let start = |id: &'static str| {
+            let (d, req) = (d.clone(), req.clone());
+            tokio::spawn(async move { d.fetch_page_scoped(&req, Some(id)).await })
+        };
+        let mut seen_queries = std::collections::HashSet::new();
+        for scoped in [true, false] {
+            sqlx::raw_sql("BEGIN; LOCK TABLE fx.locked_keys IN ACCESS EXCLUSIVE MODE").execute(&mut holder).await.unwrap();
+            let first = start("caller-a");
+            let second = start("caller-b");
+            let deadline = Instant::now() + Duration::from_secs(5);
+            loop {
+                let queries: Vec<String> = sqlx::query_scalar(
+                    "SELECT query FROM pg_stat_activity WHERE state = 'active' AND wait_event_type = 'Lock'
+                     AND left(query, 11) = '/* ts-page:'",
+                ).fetch_all(&mut watch).await.unwrap();
+                if queries.len() == 2 {
+                    assert!(queries.iter().all(|q| seen_queries.insert(q.clone())), "every request needs a fresh server tag");
+                    assert!(queries.iter().all(|q| !q.contains("caller-")), "caller IDs must stay out of SQL");
+                    break;
+                }
+                assert!(Instant::now() < deadline, "both loads must be waiting on the lock");
+                tokio::time::sleep(Duration::from_millis(30)).await;
+            }
+            if scoped {
+                let other = TableRef { schema: "fx".into(), name: "users".into() };
+                assert_eq!(d.cancel_pages_scoped(&other, Some("caller-a")).await.unwrap(), 0);
+                assert_eq!(d.cancel_pages_scoped(&req.table, Some("old-id")).await.unwrap(), 0);
+                let duplicate = tokio::time::timeout(Duration::from_secs(2), start("caller-a")).await
+                    .expect("a duplicate load ID should be rejected before waiting on the table").unwrap();
+                assert!(duplicate.is_err());
+                assert_eq!(d.cancel_pages_scoped(&req.table, Some("caller-a")).await.unwrap(), 1);
+            } else {
+                assert_eq!(d.cancel_pages(&req.table).await.unwrap(), 2);
+            }
+            let first = tokio::time::timeout(Duration::from_secs(5), first).await.expect("Stop must end the locked query");
+            assert!(first.unwrap().is_err());
+            sqlx::raw_sql("ROLLBACK").execute(&mut holder).await.unwrap();
+            let second = second.await.unwrap();
+            assert_eq!(second.is_ok(), scoped, "scoped Stop should spare the other page");
+        }
+        assert!(d.fetch_page_scoped(&req, Some("retry")).await.is_ok());
+        assert_eq!(d.cancel_pages_scoped(&req.table, Some("caller-a")).await.unwrap(), 0);
+        holder.close().await.unwrap();
+        watch.close().await.unwrap();
+        d.close().await;
+    }).await;
+}

@@ -178,11 +178,11 @@ export function TableView({ tab }: { tab: TableTab }) {
     runExportRef.current(exportRequest.format);
   }, [exportRequest, loaded, exportRunning, setExportRequest]);
 
-  const lastReq = useRef<PageRequest | null>(null);
+  const lastReq = useRef<{ req: PageRequest; loadId: string } | null>(null);
   const seq = useRef(0);
   // Set once the load in flight has run for STOP_AFTER_MS; a new load starts the wait again.
   const [slow, setSlow] = useState(false);
-  const [loadId, setLoadId] = useState(0);
+  const [loadSequence, setLoadSequence] = useState(0);
 
   const load = useCallback(
     async (next: { filter: string | null; sort: SortSpec | null; page: number }, afterSave = false) => {
@@ -190,12 +190,13 @@ export function TableView({ tab }: { tab: TableTab }) {
       // A finished export's status (done, canceled, failed) gives the footer back; a running one stays.
       clearExport();
       const req: PageRequest = { table, ...next, pageSize: PAGE_SIZE };
-      lastReq.current = req;
+      const loadId = crypto.randomUUID();
+      lastReq.current = { req, loadId };
       const id = ++seq.current;
       setLoading(true);
-      setLoadId(id);
+      setLoadSequence(id);
       try {
-        const result = await api.fetchPage(req);
+        const result = await api.fetchPage(req, loadId);
         if (id !== seq.current) return;
         setData(result);
         setFilter(req.filter ?? null);
@@ -233,15 +234,17 @@ export function TableView({ tab }: { tab: TableTab }) {
       clearTimeout(t);
       setSlow(false);
     };
-  }, [loading, loadId]);
+  }, [loading, loadSequence]);
   const stoppable = loading && slow && !!kind && canStopPage(kind);
   // Stop: the load's result is ignored and the server cancels its query; Retry loads it again.
   // A cancel that fails says so: the query may still be running.
   const stop = () => {
+    const request = lastReq.current;
+    if (!request) return;
     const id = ++seq.current;
     setLoading(false);
     setError({ kind: "query", message: STOPPED_MESSAGE });
-    api.cancelPage(table).catch((e) => {
+    api.cancelPage(request.req.table, request.loadId).catch((e) => {
       console.error("cancel_page failed", e);
       // A Retry meanwhile owns the banner.
       if (id !== seq.current) return;
@@ -266,7 +269,7 @@ export function TableView({ tab }: { tab: TableTab }) {
     // Keep the reload pending until thaw. Its fetch updates the persisted view.
     if (updateAttempt !== null || seenNonce.current === reloadNonce) return;
     seenNonce.current = reloadNonce;
-    const r = lastReq.current;
+    const r = lastReq.current?.req;
     if (r) void load({ filter: r.filter ?? null, sort: r.sort ?? null, page: r.page }, true);
   }, [reloadNonce, load, updateAttempt]);
 
@@ -299,7 +302,7 @@ export function TableView({ tab }: { tab: TableTab }) {
     return t?.kind === "table" ? (t.reloadNonce ?? 0) : 0;
   };
   const retry = () => {
-    const r = lastReq.current;
+    const r = lastReq.current?.req;
     if (r) guardedLoad({ filter: r.filter ?? null, sort: r.sort ?? null, page: r.page });
   };
 

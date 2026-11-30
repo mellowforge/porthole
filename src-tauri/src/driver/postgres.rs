@@ -42,6 +42,7 @@ type PageLoads = Mutex<HashMap<(String, String), HashMap<String, LoadState>>>;
 /// What Stop needs to know about one page load.
 #[derive(Default)]
 struct LoadState {
+    caller_id: Option<String>,
     /// Stop was asked for: the load sends nothing more.
     stopped: bool,
     /// A tagged query of the load was sent, so it may be running on the server.
@@ -67,11 +68,16 @@ struct PageLoad<'a> {
 
 impl<'a> PageLoad<'a> {
     /// A fresh load with the tag `/* ts-page:<uuid> */`, registered under `table`.
-    fn register(loads: &'a PageLoads, table: &TableRef) -> Self {
+    fn register(loads: &'a PageLoads, table: &TableRef, caller_id: Option<&str>) -> AppResult<Self> {
         let key = (table.schema.clone(), table.name.clone());
         let tag = format!("/* ts-page:{} */", uuid::Uuid::new_v4());
-        lock_loads(loads).entry(key.clone()).or_default().insert(tag.clone(), LoadState::default());
-        Self { loads, key, tag }
+        let mut registry = lock_loads(loads);
+        let table_loads = registry.entry(key.clone()).or_default();
+        if caller_id.is_some() && table_loads.values().any(|load| load.caller_id.as_deref() == caller_id) {
+            return Err(AppError::Query("This page load ID is already running.".into()));
+        }
+        table_loads.insert(tag.clone(), LoadState { caller_id: caller_id.map(str::to_owned), ..LoadState::default() });
+        Ok(Self { loads, key, tag })
     }
 
     /// Called right before sending one of the load's tagged queries: an error, without
@@ -983,8 +989,12 @@ impl Driver for PostgresDriver {
     }
 
     async fn fetch_page(&self, req: &PageRequest) -> AppResult<TablePage> {
+        self.fetch_page_scoped(req, None).await
+    }
+
+    async fn fetch_page_scoped(&self, req: &PageRequest, load_id: Option<&str>) -> AppResult<TablePage> {
         // Registered first, so Stop during the structure lookup still stops the load.
-        let load = PageLoad::register(&self.page_loads, &req.table);
+        let load = PageLoad::register(&self.page_loads, &req.table, load_id)?;
         let structure = self.read_structure(&req.table, true).await?;
         let (key_names, editing) = (structure.primary_key.clone(), structure.editing);
         let d = &self.dialect;
@@ -1044,24 +1054,32 @@ impl Driver for PostgresDriver {
         })
     }
 
-    /// Marks every load of `table` stopped (none sends another query) and cancels on the server
+    async fn cancel_pages(&self, table: &TableRef) -> AppResult<u32> {
+        self.cancel_pages_scoped(table, None).await
+    }
+
+    /// Marks matching loads of `table` stopped (none sends another query) and cancels on the server
     /// the queries they already sent. Returns how many loads it stopped: 0 when none was loading.
     /// The cancel runs on a fresh connection, not the pool: slow pages may hold every pooled one.
-    async fn cancel_pages(&self, table: &TableRef) -> AppResult<u32> {
-        let (stopped, sent): (usize, Vec<String>) = {
+    async fn cancel_pages_scoped(&self, table: &TableRef, load_id: Option<&str>) -> AppResult<u32> {
+        let (stopped, sent) = {
             let mut m = lock_loads(&self.page_loads);
-            match m.get_mut(&(table.schema.clone(), table.name.clone())) {
-                None => (0, Vec::new()),
-                Some(loads) => {
-                    for state in loads.values_mut() {
-                        state.stopped = true;
+            let mut stopped = 0_u32;
+            let mut sent = Vec::new();
+            if let Some(loads) = m.get_mut(&(table.schema.clone(), table.name.clone())) {
+                for (tag, state) in loads {
+                    if load_id.is_some() && state.caller_id.as_deref() != load_id {
+                        continue;
                     }
-                    let sent = loads.iter().filter(|(_, s)| s.sent).map(|(tag, _)| tag.clone()).collect();
-                    (loads.len(), sent)
+                    state.stopped = true;
+                    stopped = stopped.saturating_add(1);
+                    if state.sent {
+                        sent.push(tag.clone());
+                    }
                 }
             }
+            (stopped, sent)
         };
-        let stopped = u32::try_from(stopped).unwrap_or(u32::MAX);
         if sent.is_empty() {
             return Ok(stopped);
         }
