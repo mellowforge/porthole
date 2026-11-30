@@ -82,6 +82,7 @@ export function TableView({ tab }: { tab: TableTab }) {
   const [sort, setSort] = useState<SortSpec | null>(tab.view.sort);
   const tabId = tab.id;
   const setMode = (m: TableViewState["mode"]) => {
+    if (m !== "data") setSelectedCell(null);
     setModeState(m);
     updateTableView(tabId, { mode: m });
   };
@@ -229,7 +230,6 @@ export function TableView({ tab }: { tab: TableTab }) {
       lastReq.current = req;
       const profile = useApp.getState().active?.profile;
       const loadKind = profile?.kind;
-      setSelectedCell(null);
       setMenuAt(null);
       setFollowError(null);
       if (loadKind && canStopPage(loadKind)) {
@@ -244,6 +244,7 @@ export function TableView({ tab }: { tab: TableTab }) {
         const result = await api.fetchPage(req, loadId);
         if (id !== seq.current) return;
         page.current = { data: result, profile, sequence: id };
+        setSelectedCell(null);
         setData(result);
         setFilter(req.filter ?? null);
         setSort(req.sort ?? null);
@@ -490,6 +491,7 @@ export function TableView({ tab }: { tab: TableTab }) {
                 rowOffset={pageIndex * PAGE_SIZE}
                 sort={sort}
                 onHeaderClick={(name) => guardedLoad({ filter, sort: nextSort(sort, name), page: 0 })}
+                pageRevision={page.current?.sequence}
                 onSelectedCell={data.foreignKeys?.length ? (cell) => {
                   setSelectedCell(cell && page.current ? { ...cell, page: page.current } : null);
                 } : undefined}

@@ -1,4 +1,4 @@
-import { act, render, screen } from "@testing-library/react";
+import { act, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { CompactSelection, GridCellKind } from "@glideapps/glide-data-grid";
 import type { DataEditorProps, GridCell, GridSelection, TextCell } from "@glideapps/glide-data-grid";
 import { beforeEach, describe, expect, it, vi } from "vitest";
@@ -20,6 +20,11 @@ vi.mock("@glideapps/glide-data-grid", async (importOriginal) => {
   };
 });
 
+vi.mock("../api/tauri", () => ({ fetchPage: vi.fn(), tableStructure: vi.fn(), cancelPage: vi.fn() }));
+import * as api from "../api/tauri";
+import type { ConnectedInfo, TablePage } from "../api/types";
+import { type TableTab, useApp } from "../state/store";
+import { TableView } from "./TableView";
 import { mockSystemAppearance } from "../test/mockSystemAppearance";
 import { DataGrid, type DataGridProps } from "./DataGrid";
 
@@ -254,5 +259,80 @@ describe("DataGrid read-only cells (blob values)", () => {
     expect(cell(1, 0).readonly).toBe(false);
     hover(1, 0);
     expect(screen.queryByRole("tooltip")).toBeNull();
+  });
+});
+
+describe("TableView grid selection lifecycle", () => {
+  const table = { schema: "public", name: "orders" };
+  const page: TablePage = {
+    columns: ["id", "customer_id"].map((name) => ({
+      name, dataType: "int4", castType: "integer", fullType: "integer", isPrimaryKey: name === "id",
+      nullable: false, readOnly: false, default: null,
+    })),
+    primaryKey: ["id"], rows: [["101", "42"], ["102", "7"]], editing: { kind: "allowed" },
+    matches: null, total: { kind: "exact", value: 2 }, elapsedMs: 1,
+    foreignKeys: [{ name: "customer_fk", columns: ["customer_id"], refTable: { schema: "public", name: "customers" }, refColumns: ["id"] }],
+  };
+  async function start() {
+    useApp.setState({ ...useApp.getInitialState(), screen: "workspace", active: { profile: { kind: "postgres" } } as ConnectedInfo }, true);
+    useApp.getState().openTable(table);
+    vi.mocked(api.fetchPage).mockReset().mockResolvedValue(page);
+    vi.mocked(api.tableStructure).mockResolvedValue({ ...page, relation: "table", indexes: [], foreignKeys: [] });
+    function Live() {
+      return <TableView tab={useApp((s) => s.tabs[0]) as TableTab} />;
+    }
+    render(<Live />);
+    await screen.findByTestId("editor");
+    choose(0);
+    expect(screen.getByRole("button", { name: "Open referenced row" })).toBeTruthy();
+  }
+  function choose(row: number) {
+    act(() => h.props.onGridSelectionChange?.({
+      ...selection(CompactSelection.empty()),
+      current: { cell: [1, row], range: { x: 1, y: row, width: 1, height: 1 }, rangeStack: [] },
+    }));
+  }
+  async function replacePage(foreignKeys: TablePage["foreignKeys"]) {
+    vi.mocked(api.fetchPage).mockResolvedValueOnce({ ...page, rows: [["201", "3"], ["202", "4"]], foreignKeys });
+    act(() => h.props.onHeaderClicked?.(0, {} as never));
+    await waitFor(() => expect(cell(0, 0).data).toBe("201"));
+  }
+
+  it("clears both the highlight and reference action on a Structure round trip", async () => {
+    await start();
+    fireEvent.click(screen.getByRole("button", { name: "Structure" }));
+    fireEvent.click(screen.getByRole("button", { name: "Data" }));
+    expect(h.props.gridSelection?.current).toBeUndefined();
+    expect(screen.queryByRole("button", { name: "Open referenced row" })).toBeNull();
+  });
+
+  it("clears the highlight and reference action on an applied page and preserves resized widths", async () => {
+    await start();
+    act(() => h.props.onColumnResize?.(h.props.columns[1], 222, 1, 222));
+    await replacePage(page.foreignKeys);
+    expect(h.props.gridSelection?.current).toBeUndefined();
+    expect(screen.queryByRole("button", { name: "Open referenced row" })).toBeNull();
+    expect((h.props.columns[1] as { width: number }).width).toBe(222);
+  });
+
+  it("keeps the displayed selection for keyboard editing when a replacement filter fails", async () => {
+    await start();
+    vi.mocked(api.fetchPage).mockRejectedValueOnce({ kind: "filter", message: "Unknown column" });
+    const filter = screen.getByRole("textbox", { name: "Filter" });
+    fireEvent.change(filter, { target: { value: "missing = 1" } });
+    fireEvent.keyDown(filter, { key: "Enter" });
+    await screen.findByText("Unknown column");
+    expect(h.props.gridSelection?.current?.cell).toEqual([1, 0]);
+    expect(screen.queryByRole("button", { name: "Open referenced row" })).toBeNull();
+  });
+
+  it("deletes the newly selected row with Shift+F10 after the last foreign key disappears", async () => {
+    await start();
+    await replacePage([]);
+    choose(1);
+    act(() => h.props.onKeyDown?.({ key: "F10", shiftKey: true, bounds: { x: 48, y: 60, height: 30 },
+      cancel: vi.fn(), preventDefault: vi.fn() } as never));
+    fireEvent.click(screen.getByRole("menuitem", { name: "Delete row" }));
+    expect((useApp.getState().tabs[0] as TableTab).pending.deletes).toEqual({ '["202"]': ["202"] });
   });
 });

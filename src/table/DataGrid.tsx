@@ -28,6 +28,8 @@ export interface GridColumnInfo {
 export interface GridPosition { row: number; col: number }
 
 export interface DataGridProps {
+  /** Changes only when the displayed page is replaced. */
+  pageRevision?: number;
   onSelectedCell?: (cell: GridPosition | null) => void;
   onCellMenu?: (row: number, col: number, at: { x: number; y: number }, focusGrid: () => void) => void;
   columns: GridColumnInfo[];
@@ -56,6 +58,7 @@ export interface DataGridProps {
   extraRows?: number;
 }
 
+const EMPTY_SELECTION: GridSelection = { rows: CompactSelection.empty(), columns: CompactSelection.empty() };
 const ROW_NUM_WIDTH = 48;
 const DEFAULT_WIDTH = 160;
 
@@ -151,6 +154,7 @@ export function DataGrid({
   rowOffset,
   sort = null,
   onHeaderClick,
+  pageRevision,
   onSelectedCell,
   onCellMenu,
   editable,
@@ -166,9 +170,9 @@ export function DataGrid({
   // Editable grids use Glide's row markers (clickable, so whole rows can be selected and deleted);
   // read-only grids keep a plain row-number column at index 0.
   const first = editable ? 0 : 1;
-  const [selection, setSelection] = useState<GridSelection>(() => ({
-    rows: CompactSelection.empty(), columns: CompactSelection.empty(),
-  }));
+  const [selected, setSelected] = useState({ pageRevision, selection: EMPTY_SELECTION });
+  const selection = selected.pageRevision === pageRevision ? selected.selection : EMPTY_SELECTION;
+  const controlsSelection = !!(onSelectedCell || onCellMenu);
   const selectedPosition = (s: GridSelection) => {
     const cell = s.current?.cell;
     return cell && cell[0] >= first ? { row: cell[1], col: cell[0] - first } : null;
@@ -307,11 +311,11 @@ export function DataGrid({
           const c = columns[col - first];
           if (c) onHeaderClick?.(c.name);
         }}
-        gridSelection={onSelectedCell ? selection : undefined}
-        onGridSelectionChange={onSelectedCell && ((next) => {
-          setSelection(next);
-          onSelectedCell(selectedPosition(next));
-        })}
+        gridSelection={controlsSelection ? selection : undefined}
+        onGridSelectionChange={controlsSelection ? (next) => {
+          setSelected({ pageRevision, selection: next });
+          onSelectedCell?.(selectedPosition(next));
+        } : undefined}
         onCellContextMenu={editable || onCellMenu ? onCellContextMenu : undefined}
         onKeyDown={onCellMenu && ((e) => {
           const cell = selectedPosition(selection);
