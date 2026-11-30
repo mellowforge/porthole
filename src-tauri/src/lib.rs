@@ -20,6 +20,8 @@ pub mod secrets;
 pub mod session;
 pub mod sqltext;
 mod ssh;
+#[cfg(target_os = "macos")]
+mod updater;
 pub mod windows;
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
@@ -56,6 +58,8 @@ pub fn run() {
             }
         })
         .setup(|app| {
+            #[cfg(target_os = "macos")]
+            updater::register(app.handle())?;
             let dir = app.path().app_data_dir()?;
             std::fs::create_dir_all(&dir)?;
             if let Some(parent) = dir.parent() {
