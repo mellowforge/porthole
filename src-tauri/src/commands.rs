@@ -528,19 +528,31 @@ pub async fn load_tab_state_for(db: &AppDb, sessions: &Sessions, label: &str) ->
     Ok(snapshot)
 }
 
-/// Let an explicit discard replace a snapshot that failed to load. An ordinary save must preserve it.
-async fn discard_tab_state_for(db: &AppDb, sessions: &Sessions, label: &str, json: &str) -> AppResult<TabCommit> {
+#[derive(serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TabWriteScope {
+    connection_id: String,
+    valid_until: u64,
+}
+
+#[derive(PartialEq)]
+enum TabWrite { Ordinary, Discard, Strict }
+
+async fn save_ordinary_tabs(
+    db: &AppDb, sessions: &Sessions, label: &str, json: &str, scope: Option<&TabWriteScope>, mode: TabWrite,
+) -> AppResult<TabCommit> {
     let _write = sessions.tab_writes.lock().await;
-    let Some(owner) = sessions.tab_owner(label)? else { return Ok(TabCommit::NotOwner) };
-    db.save_tab_state(&owner.connection_id, json).await?;
-    sessions.accept_tab_baseline(label, owner.seq)?;
-    Ok(TabCommit::Committed)
+    // The renderer may have timed out and sent a newer write while this request waited for IPC or SQLite.
+    if let Some(scope) = scope
+        && std::time::UNIX_EPOCH.elapsed().map_or(true, |now| now.as_millis() >= u128::from(scope.valid_until)) {
+        return Ok(TabCommit::Stale);
+    }
+    persist_tabs(db, sessions, label, scope.map(|s| s.connection_id.as_str()), json, mode).await
 }
 
 /// Saves the window's tabs when it owns the connection and can safely replace the stored snapshot.
 pub async fn save_tab_state_for(db: &AppDb, sessions: &Sessions, label: &str, json: &str) -> AppResult<TabCommit> {
-    let _write = sessions.tab_writes.lock().await;
-    persist_tabs(db, sessions, label, None, json).await
+    save_ordinary_tabs(db, sessions, label, json, None, TabWrite::Ordinary).await
 }
 
 /// Only the first window on a connection restores its tabs; any other starts empty.
@@ -563,13 +575,12 @@ pub async fn save_tab_state(
     sessions: State<'_, Sessions>,
     json: String,
     discard: Option<bool>,
+    scope: Option<TabWriteScope>,
 ) -> AppResult<TabCommit> {
     #[cfg(target_os = "macos")]
     let _activity = crate::restart::activity(&window)?;
-    if discard == Some(true) {
-        return discard_tab_state_for(&db, &sessions, window.label(), &json).await;
-    }
-    save_tab_state_for(&db, &sessions, window.label(), &json).await
+    let mode = if discard == Some(true) { TabWrite::Discard } else { TabWrite::Ordinary };
+    save_ordinary_tabs(&db, &sessions, window.label(), &json, scope.as_ref(), mode).await
 }
 
 #[derive(serde::Serialize, Debug, PartialEq)]
@@ -580,6 +591,7 @@ pub enum TabCommit {
     NotOwner,
     Preserved,
     Conflict,
+    Stale,
 }
 
 fn empty_tab_snapshot(json: &str) -> bool {
@@ -594,17 +606,21 @@ async fn commit_update_tabs(
 ) -> AppResult<TabCommit> {
     let _write = sessions.tab_writes.lock().await;
     restart.require_snapshot(label, attempt)?;
-    persist_tabs(db, sessions, label, Some(expected), json).await
+    persist_tabs(db, sessions, label, Some(expected), json, TabWrite::Strict).await
 }
 
-async fn persist_tabs(db: &AppDb, sessions: &Sessions, label: &str, expected: Option<&str>, json: &str) -> AppResult<TabCommit> {
+async fn persist_tabs(db: &AppDb, sessions: &Sessions, label: &str, expected: Option<&str>, json: &str, mode: TabWrite) -> AppResult<TabCommit> {
     let Some(owner) = sessions.tab_owner(label)? else { return Ok(TabCommit::NotOwner) };
     let id = &owner.connection_id;
     if expected.is_some_and(|expected| expected != id) {
-        return Err(AppError::Storage("The connection changed before its tabs could be saved.".into()));
+        if mode == TabWrite::Strict {
+            return Err(AppError::Storage("The connection changed before its tabs could be saved.".into()));
+        }
+        return Ok(TabCommit::Stale);
     }
-    if owner.has_baseline && expected.is_none() {
+    if mode == TabWrite::Discard || (owner.has_baseline && mode == TabWrite::Ordinary) {
         db.save_tab_state(id, json).await?;
+        if mode == TabWrite::Discard { sessions.accept_tab_baseline(label, owner.seq)?; }
         return Ok(TabCommit::Committed);
     }
 
@@ -1230,6 +1246,33 @@ mod tests {
         drop(writing);
         assert!(strict.await.is_err());
         assert_eq!(db.load_tab_state(&profile.id).await.unwrap().as_deref(), Some("newer draft"));
+    }
+
+    #[tokio::test]
+    async fn expired_or_retargeted_ordinary_writes_and_discards_preserve_newer_tabs() {
+        let (_dir, db) = db().await;
+        let sessions = Sessions::default();
+        let profile = db.upsert_connection(profile("")).await.unwrap();
+        sessions.set("w", profile.clone(), fake_driver()).await;
+        save_tab_state_for(&db, &sessions, "w", "new draft").await.unwrap();
+        // Expiry must be checked after the older request actually acquires the lock.
+        let writing = sessions.tab_writes.lock().await;
+        let soon = TabWriteScope {
+            connection_id: profile.id.clone(),
+            valid_until: std::time::UNIX_EPOCH.elapsed().unwrap().as_millis() as u64 + 10,
+        };
+        let mut delayed = std::pin::pin!(save_ordinary_tabs(&db, &sessions, "w", "obsolete draft", Some(&soon), TabWrite::Ordinary));
+        assert!(tokio::time::timeout(std::time::Duration::from_millis(25), delayed.as_mut()).await.is_err());
+        drop(writing);
+        assert_eq!(delayed.await.unwrap(), TabCommit::Stale);
+        let expired = TabWriteScope { connection_id: profile.id.clone(), valid_until: 0 };
+        let wrong = TabWriteScope { connection_id: "old profile".into(), valid_until: u64::MAX };
+        for scope in [&expired, &wrong] {
+            for mode in [TabWrite::Ordinary, TabWrite::Discard] {
+                assert_eq!(save_ordinary_tabs(&db, &sessions, "w", "obsolete draft", Some(scope), mode).await.unwrap(), TabCommit::Stale);
+            }
+        }
+        assert_eq!(db.load_tab_state(&profile.id).await.unwrap().as_deref(), Some("new draft"));
     }
 
     #[tokio::test]

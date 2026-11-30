@@ -93,8 +93,8 @@ export const listHistory = (limit: number): Promise<HistoryEntry[]> => invoke("l
 
 export const loadTabState = (): Promise<string | null> => invoke("load_tab_state");
 
-export type TabSaveResult = "committed" | "unchanged" | "notOwner" | "preserved" | "conflict";
-export const saveTabState = (json: string, options?: { discard: true }): Promise<TabSaveResult | void> => invoke("save_tab_state", { json, ...options });
+export type TabSaveResult = "committed" | "unchanged" | "notOwner" | "preserved" | "conflict" | "stale";
+export const saveTabState = (json: string, options?: { scope?: { connectionId: string; validUntil: number }; discard?: true }): Promise<TabSaveResult | void> => invoke("save_tab_state", { json, ...options });
 
 /** Releases this workspace’s claim on the connection’s saved tabs. */
 export const releaseTabState = (): Promise<void> => invoke("release_tab_state");
