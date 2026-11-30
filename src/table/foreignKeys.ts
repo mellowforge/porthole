@@ -43,29 +43,41 @@ function nativeLiteral(kind: "postgres" | "mysql", column: ColumnInfo, value: st
   return scalar ?? null;
 }
 
+function sourceLiteral(
+  kind: DbKind, column: ColumnInfo, value: string | null, storageType?: CellTypeCode | null,
+): LiteralKind | null {
+  // The single-line filter must preserve the fetched value, including every decoded character.
+  if (value === null || /[\r\n\0]/.test(value) || (kind !== "postgres" && value.includes("�"))) return null;
+  if (kind === "sqlite") {
+    if (storageType === "i" && fitsInteger(value, 64, false)) return "integer";
+    return storageType === "t" ? "text" : null;
+  }
+  if (kind !== "postgres" && kind !== "mysql") return null;
+  const literal = nativeLiteral(kind, column, value);
+  if (kind === "mysql" && storageType !== (literal === "integer" ? "i" : "t")) return null;
+  return literal;
+}
+
+export function foreignKeySourceEligible(
+  kind: DbKind, column: ColumnInfo, value: string | null, storageType?: CellTypeCode | null,
+): boolean {
+  return sourceLiteral(kind, column, value, storageType) !== null;
+}
+
 /** Checks the scalar types and fetched value of a single-column relationship candidate. */
 export function foreignKeyFilter(
   kind: DbKind, sourceColumn: ColumnInfo, targetColumn: ColumnInfo, value: string | null,
   storageType?: CellTypeCode | null,
 ): string | null {
-  // The filter is edited in a single-line input. A replacement character can mask invalid source bytes.
-  if (value === null || !targetColumn.name || /[\r\n\0]/.test(value) || /[\r\n\0]/.test(targetColumn.name)) return null;
-  if (kind !== "postgres" && value.includes("�")) return null;
-
-  let literal: LiteralKind | null = null;
-  if (kind === "sqlite") {
-    const affinity = targetColumn.castType;
-    if (storageType === "i" && ["integer", "numeric", "blob", "text"].includes(affinity) && fitsInteger(value, 64, false)) {
-      literal = "integer";
-    } else if (storageType === "t" && ["text", "blob"].includes(affinity)) {
-      literal = "text";
-    }
-  } else if (kind === "postgres" || kind === "mysql") {
-    literal = nativeLiteral(kind, sourceColumn, value);
-    if (literal !== nativeLiteral(kind, targetColumn, value)) return null;
-    if (kind === "mysql" && storageType !== (literal === "integer" ? "i" : "t")) return null;
-  }
+  if (value === null || !targetColumn.name || /[\r\n\0]/.test(targetColumn.name)) return null;
+  const literal = sourceLiteral(kind, sourceColumn, value, storageType);
   if (!literal) return null;
+  if (kind === "sqlite") {
+    const affinities = literal === "integer" ? ["integer", "numeric", "blob", "text"] : ["text", "blob"];
+    if (!affinities.includes(targetColumn.castType)) return null;
+  } else if ((kind !== "postgres" && kind !== "mysql") || literal !== nativeLiteral(kind, targetColumn, value)) {
+    return null;
+  }
   const token = literal === "integer" ? value : `'${value.replace(/'/g, "''")}'`;
   return `${columnToken(targetColumn.name)} = ${token}`;
 }

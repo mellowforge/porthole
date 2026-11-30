@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 import type { ColumnInfo } from "../api/types";
-import { foreignKeyFilter } from "./foreignKeys";
+import { foreignKeyFilter, foreignKeySourceEligible } from "./foreignKeys";
 
 const col = (dataType: string, fullType = dataType, castType = dataType, name = "id"): ColumnInfo => ({
   name, dataType, fullType, castType, nullable: false, default: null, isPrimaryKey: false, readOnly: false,
@@ -65,4 +65,13 @@ describe("foreignKeyFilter", () => {
     expect(foreignKeyFilter("postgres", col("numeric"), col("numeric"), "5")).toBeNull();
     expect(foreignKeyFilter("mongodb", text, text, "5", "t")).toBeNull();
   });
+});
+
+
+it("checks fetched source scalars before looking up the actual target affinity", () => {
+  const real = col("REAL", "REAL", "real");
+  expect(foreignKeySourceEligible("sqlite", real, "007", "t")).toBe(true);
+  expect(foreignKeySourceEligible("sqlite", real, "1.5", "r")).toBe(false);
+  expect(foreignKeySourceEligible("mysql", unsigned, "42", "t")).toBe(false);
+  expect(foreignKeySourceEligible("postgres", int8, null)).toBe(false);
 });

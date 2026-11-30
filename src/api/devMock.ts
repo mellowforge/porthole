@@ -21,6 +21,7 @@ import type {
   SqlAnalysis,
   StatementSpan,
   TablePage,
+  TableRef,
   TableStructure,
   TestResult,
 } from "./types";
@@ -127,6 +128,27 @@ const structure: TableStructure = {
   ],
   foreignKeys: [],
 };
+
+const fixtureId = (name: string) => col(name, "int4", {
+  fullType: "integer", castType: "integer", isPrimaryKey: name === "id", nullable: name !== "id",
+});
+const customerTable: TableRef = { schema: "public", name: "customers" };
+const relatedTables = {
+  orders: {
+    columns: [fixtureId("id"), fixtureId("customer_id"), col("status", "text")],
+    rows: [["101", "42", "paid"], ["102", "7", "open"], ["103", null, "draft"]],
+    foreignKeys: [{ name: "orders_customer_fk", columns: ["customer_id"], refTable: customerTable, refColumns: ["id"] }],
+  },
+  customers: {
+    columns: [fixtureId("id"), col("name", "text"), col("status", "text")],
+    rows: [["42", "Ada", "active"], ["7", "Lin", "active"]],
+    foreignKeys: [],
+  },
+};
+function relatedFixture(table: TableRef) {
+  return connected?.kind === "postgres" && table.schema === "public" && (table.name === "orders" || table.name === "customers")
+    ? relatedTables[table.name] : null;
+}
 
 /** MongoDB's `typed`: one field per BSON type, with the cell codes the core sends (`x` is not editable). */
 const typedColumns: ColumnInfo[] = [
@@ -269,6 +291,28 @@ function fetchPage(req: PageRequest): Promise<TablePage> {
   if (req.filter && req.filter.includes("nope")) {
     const position = req.filter.indexOf("nope");
     return Promise.reject({ kind: "filter", message: 'Unknown column "nope"', position });
+  }
+  const fixture = relatedFixture(req.table);
+  if (fixture) {
+    let matched = [...fixture.rows];
+    if (req.filter) {
+      const eq = /^(\w+)\s*=\s*(?:(-?\d+)|'((?:[^']|'')*)')$/.exec(req.filter.trim());
+      const col = fixture.columns.findIndex((c) => c.name === eq?.[1]);
+      if (!eq || col < 0) return Promise.reject({ kind: "filter", message: "This fixture supports a single column equality." });
+      const value = eq[2] ?? eq[3].replace(/''/g, "'");
+      matched = matched.filter((row) => row[col] === value);
+    }
+    if (req.sort) {
+      const index = fixture.columns.findIndex((c) => c.name === req.sort?.column);
+      const direction = req.sort.descending ? -1 : 1;
+      matched.sort((a, b) => direction * (a[index] ?? "").localeCompare(b[index] ?? "", undefined, { numeric: true }));
+    }
+    return delay<TablePage>({
+      columns: fixture.columns, foreignKeys: fixture.foreignKeys, primaryKey: ["id"], editing: { kind: "allowed" },
+      rows: matched.slice(req.page * req.pageSize, (req.page + 1) * req.pageSize),
+      total: { kind: "exact", value: fixture.rows.length },
+      matches: req.filter ? { kind: "exact", value: matched.length } : null, elapsedMs: 2,
+    });
   }
   const isView = req.table.name === "active_users" || req.table.name === "monthly_revenue";
   return delay({
@@ -440,7 +484,8 @@ const mockDatabases: Record<string, Record<string, Record<string, string[]>>> = 
   app_dev: {
     public: {
       users: ["id", "name", "email", "status", "last_login"],
-      orders: ["id", "user_id", "total", "created_at"],
+      orders: relatedTables.orders.columns.map((c) => c.name),
+      customers: relatedTables.customers.columns.map((c) => c.name),
     },
     audit: { audit_log: ["id", "actor", "action", "at"] },
   },
@@ -503,7 +548,12 @@ export async function mockInvoke(cmd: string, args?: Record<string, unknown>): P
       if (isMongo(connected)) return delay(mongoTrees[String(args?.schema)] ?? { tables: [], views: [], functions: [] });
       if (isMysql(connected)) return delay<SchemaTree>({ ...tree, functions: mysqlRoutines });
       return delay(isSqlite(connected) ? { ...tree, functions: [] } : tree);
-    case "table_structure":
+    case "table_structure": {
+      const fixture = relatedFixture(args?.table as TableRef);
+      if (fixture) return delay<TableStructure>({
+        columns: fixture.columns, foreignKeys: fixture.foreignKeys, indexes: [], primaryKey: ["id"],
+        relation: "table", editing: { kind: "allowed" },
+      });
       if (isMongo(connected)) {
         const cols = (args?.table as { name?: string } | undefined)?.name === "typed" ? typedColumns : mongoUserColumns;
         return delay<TableStructure>({
@@ -516,6 +566,7 @@ export async function mockInvoke(cmd: string, args?: Record<string, unknown>): P
         });
       }
       return delay(structure);
+    }
     case "fetch_page":
       if (isMongo(connected)) return delay(mongoPage(args?.req as PageRequest));
       return fetchPage(args?.req as PageRequest);

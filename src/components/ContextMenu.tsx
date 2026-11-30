@@ -14,18 +14,24 @@ export interface ContextMenuProps {
   /** A muted line above the items; not a menu item. */
   note?: string;
   onClose: () => void;
+  onEscape?: () => void;
 }
 
 /** A menu at the pointer. Closes on Esc, outside click and item click. */
-export function ContextMenu({ x, y, items, note, onClose }: ContextMenuProps) {
+export function ContextMenu({ x, y, items, note, onClose, onEscape }: ContextMenuProps) {
   const ref = useRef<HTMLDivElement>(null);
   const close = useRef(onClose);
   close.current = onClose;
+  const escape = useRef(onEscape);
+  escape.current = onEscape;
 
   useEffect(() => {
     ref.current?.querySelector<HTMLElement>("[role=menuitem]:not(:disabled)")?.focus();
     const onKey = (e: globalThis.KeyboardEvent) => {
-      if (e.key === "Escape") close.current();
+      if (e.key === "Escape") {
+        close.current();
+        escape.current?.();
+      }
     };
     const onDown = (e: MouseEvent) => {
       if (!ref.current?.contains(e.target as Node)) close.current();

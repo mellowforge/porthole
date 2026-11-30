@@ -143,6 +143,29 @@ describe("DataGrid editing", () => {
     expect(scrollTo).toHaveBeenLastCalledWith(0, 3, "vertical");
   });
 
+  it.each([false, true])("uses normalized selection and context cells with editable=%s", (canEdit) => {
+    const onSelectedCell = vi.fn();
+    const onCellMenu = vi.fn();
+    render(<DataGrid columns={columns} rows={rows} rowOffset={100} editable={canEdit ? editable() : undefined}
+      onSelectedCell={onSelectedCell} onCellMenu={onCellMenu} />);
+    const col = canEdit ? 1 : 2;
+    const current = { cell: [col, 1] as const, range: { x: col, y: 1, width: 1, height: 1 }, rangeStack: [] };
+    const next = { ...selection(CompactSelection.empty()), current };
+    act(() => h.props.onGridSelectionChange?.(next));
+    expect(onSelectedCell).toHaveBeenLastCalledWith({ row: 1, col: 1 });
+    expect(h.props.gridSelection).toEqual(next);
+    const e = { bounds: { x: 100, y: 30, width: 160, height: 30 }, localEventX: 9, localEventY: 8,
+      preventDefault: vi.fn(), cancel: vi.fn() };
+    h.props.onCellContextMenu?.([col, 1], e as never);
+    expect(onCellMenu).toHaveBeenLastCalledWith(1, 1, { x: 109, y: 38 }, expect.any(Function));
+    h.props.onKeyDown?.({ ...e, key: "F10", shiftKey: true } as never);
+    expect(onCellMenu).toHaveBeenLastCalledWith(1, 1, { x: 100, y: 60 }, expect.any(Function));
+    h.props.onCellContextMenu?.([canEdit ? -1 : 0, 1], e as never);
+    expect(onCellMenu).toHaveBeenCalledTimes(2);
+    act(() => h.props.onGridSelectionChange?.(selection(CompactSelection.fromSingleSelection(0))));
+    expect(onSelectedCell).toHaveBeenLastCalledWith(null);
+  });
+
   it("onDelete with row selection marks rows and returns false", () => {
     const ed = editable();
     render(<DataGrid columns={columns} rows={rows} rowOffset={0} editable={ed} />);

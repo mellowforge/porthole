@@ -1,19 +1,22 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import * as api from "../api/tauri";
-import type { AppError, Editing, PageRequest, SortSpec, TablePage, TableRef, TableStructure } from "../api/types";
+import type { AppError, ColumnInfo, ConnectionProfile, Editing, ForeignKeyInfo, PageRequest, SortSpec, TablePage, TableRef, TableStructure } from "../api/types";
 import { Button } from "../components/Button";
 import { canStopPage } from "../connections/profile";
 import { useShortcuts } from "../hooks/useShortcuts";
 import { ExportMenu } from "../export/ExportMenu";
 import { ExportStatus } from "../export/ExportStatus";
 import { useExport } from "../export/useExport";
-import { DataGrid } from "./DataGrid";
+import { ContextMenu, type ContextMenuItem } from "../components/ContextMenu";
+import { cellType, rowTypes } from "./cells";
+import { foreignKeyFilter, foreignKeySourceEligible } from "./foreignKeys";
+import { DataGrid, type GridPosition } from "./DataGrid";
 import { FilterBar } from "./FilterBar";
 import { formatCount, nextSort, PAGE_SIZE } from "./gridModel";
 import { StructureView } from "./StructureView";
 import { errorMessage, trackWorkspaceWork, type TableTab, type TableViewState, useApp } from "../state/store";
 import { PendingBar } from "./PendingBar";
-import { counts, toChangeSet } from "./pending";
+import { counts, keyId, rowKey, toChangeSet, type PendingChanges } from "./pending";
 import { saveConfirmCopy, SqlPreview } from "./SqlPreview";
 import { useTableEditing } from "./useTableEditing";
 
@@ -52,6 +55,25 @@ async function commitOpenEditor(): Promise<void> {
   await new Promise((r) => setTimeout(r, 0));
 }
 
+interface PageSnapshot {
+  data: TablePage;
+  profile?: ConnectionProfile;
+  sequence: number;
+}
+
+interface SourceCell extends GridPosition {
+  page: PageSnapshot;
+}
+
+function unchangedCell(cell: SourceCell, pending: PendingChanges): boolean {
+  const { data } = cell.page;
+  const row = data.rows[cell.row];
+  const column = data.columns[cell.col];
+  if (!column || row?.[cell.col] == null) return false;
+  const id = keyId(rowKey(row, data.columns, data.primaryKey), rowTypes(data, cell.row));
+  return !Object.hasOwn(pending.deletes, id) && !Object.hasOwn(pending.edits[id]?.values ?? {}, column.name);
+}
+
 export function TableView({ tab }: { tab: TableTab }) {
   const { table } = tab;
   const updateTableView = useApp((s) => s.updateTableView);
@@ -86,7 +108,6 @@ export function TableView({ tab }: { tab: TableTab }) {
       : readOnlyConnection
         ? READ_ONLY_CONNECTION_NOTE
         : null;
-  const { editable, extraRows, menu } = useTableEditing(tabId, data, tab.pending, editingAllowed, locked);
 
   const activeTabId = useApp((s) => s.activeTabId);
   const connectionName = useApp((s) => s.active?.profile.name ?? "");
@@ -188,6 +209,12 @@ export function TableView({ tab }: { tab: TableTab }) {
     return Promise.all(cancellations);
   }, []);
   const seq = useRef(0);
+  const page = useRef<PageSnapshot | null>(null);
+  const [selectedCell, setSelectedCell] = useState<SourceCell | null>(null);
+  const [menuAt, setMenuAt] = useState<{
+    cell: SourceCell; x: number; y: number; focusGrid?: () => void;
+  } | null>(null);
+  const [followError, setFollowError] = useState<string | null>(null);
   // Set once the load in flight has run for STOP_AFTER_MS; a new load starts the wait again.
   const [slow, setSlow] = useState(false);
   const [loadSequence, setLoadSequence] = useState(0);
@@ -200,7 +227,11 @@ export function TableView({ tab }: { tab: TableTab }) {
       const req: PageRequest = { table, ...next, pageSize: PAGE_SIZE };
       const loadId = crypto.randomUUID();
       lastReq.current = req;
-      const loadKind = useApp.getState().active?.profile?.kind;
+      const profile = useApp.getState().active?.profile;
+      const loadKind = profile?.kind;
+      setSelectedCell(null);
+      setMenuAt(null);
+      setFollowError(null);
       if (loadKind && canStopPage(loadKind)) {
         // A matched registration can precede its running query. Retry Stop until the fetch settles.
         void cancelRunning().catch((e) => console.error("cancel_page failed", e));
@@ -212,6 +243,7 @@ export function TableView({ tab }: { tab: TableTab }) {
       try {
         const result = await api.fetchPage(req, loadId);
         if (id !== seq.current) return;
+        page.current = { data: result, profile, sequence: id };
         setData(result);
         setFilter(req.filter ?? null);
         setSort(req.sort ?? null);
@@ -319,6 +351,70 @@ export function TableView({ tab }: { tab: TableTab }) {
     if (r) guardedLoad({ filter: r.filter ?? null, sort: r.sort ?? null, page: r.page });
   };
 
+  const openCellMenu = useCallback((row: number, col: number, at: { x: number; y: number }, focusGrid?: () => void) => {
+    const s = useApp.getState();
+    const current = s.tabs.find((t) => t.id === tabId);
+    if (page.current && current?.kind === "table" && !current.saving && current.view.mode === "data" &&
+        s.activeTabId === tabId && s.updateAttempt === null) {
+      setMenuAt({ cell: { row, col, page: page.current }, ...at, focusGrid });
+    }
+  }, [tabId]);
+  const { editable, extraRows, editMenuItems } = useTableEditing(tabId, data, tab.pending, editingAllowed, locked, openCellMenu);
+  useEffect(() => {
+    if (locked || activeTabId !== tabId || mode !== "data" || updateAttempt !== null) setMenuAt(null);
+  }, [locked, activeTabId, tabId, mode, updateAttempt]);
+  const profile = page.current?.profile;
+  const isCurrent = (cell: SourceCell) => {
+    const s = useApp.getState();
+    const current = s.tabs.find((t) => t.id === tabId);
+    return cell.page === page.current && cell.page.sequence === seq.current &&
+      s.screen === "workspace" && s.active?.profile === cell.page.profile && s.activeTabId === tabId &&
+      s.updateAttempt === null && current?.kind === "table" && current.view.mode === "data" &&
+      current.reloadNonce === tab.reloadNonce && !current.saving && unchangedCell(cell, current.pending);
+  };
+
+  const follow = async (cell: SourceCell, fk: ForeignKeyInfo, column: ColumnInfo) => {
+    if (!profile || !isCurrent(cell)) return;
+    setFollowError(null);
+    const { data: fetched } = cell.page;
+    const value = fetched.rows[cell.row][cell.col];
+    const storage = cellType(fetched.cellTypes, cell.row, cell.col);
+    // Remember invalidation even if the user returns to this tab before the catalog answers.
+    let stale = false;
+    const unsubscribe = useApp.subscribe(() => { if (!isCurrent(cell)) stale = true; });
+    try {
+      const target = await api.tableStructure(fk.refTable);
+      if (stale || !isCurrent(cell)) return;
+      const targetColumn = target.columns.find((c) => c.name === fk.refColumns[0]);
+      if (!targetColumn) throw new Error("The referenced column is no longer available.");
+      const exact = foreignKeyFilter(profile.kind, column, targetColumn, value, storage);
+      if (exact === null) throw new Error("This value cannot be matched exactly to the referenced column.");
+      useApp.getState().openReference(fk.refTable, exact);
+    } catch (e) {
+      if (!stale && isCurrent(cell)) setFollowError(errorMessage(e));
+    } finally {
+      unsubscribe();
+    }
+  };
+
+  const referenceItems = (cell: SourceCell | null): ContextMenuItem[] => {
+    if (!cell || !profile || !isCurrent(cell)) return [];
+    const fetched = cell.page.data;
+    const column = fetched.columns[cell.col];
+    if (!foreignKeySourceEligible(profile.kind, column, fetched.rows[cell.row][cell.col], cellType(fetched.cellTypes, cell.row, cell.col))) return [];
+    const keys = fetched.foreignKeys?.filter((fk) => fk.columns.length === 1 && fk.columns[0] === column.name && fk.refColumns.length === 1) ?? [];
+    return keys.map((fk) => ({
+      label: keys.length === 1 ? "Open referenced row" :
+        `Open referenced row · ${fk.refTable.schema}.${fk.refTable.name}.${fk.refColumns[0]} (${fk.name})`,
+      onSelect: () => void follow(cell, fk, column),
+    }));
+  };
+  const selectedActions = referenceItems(selectedCell);
+  const menuItems = menuAt && menuAt.cell.page === page.current &&
+    activeTabId === tabId && !locked && updateAttempt === null ? [
+    ...referenceItems(menuAt.cell), ...(editMenuItems?.(menuAt.cell.row, menuAt.cell.col) ?? []),
+  ] : [];
+
   const columns = data?.columns ?? [];
   const count = data ? (data.matches ?? data.total) : null;
   const rowCount = data?.rows.length ?? 0;
@@ -379,6 +475,7 @@ export function TableView({ tab }: { tab: TableTab }) {
               Rows here have no fixed order, so paging can repeat or skip a row.
             </p>
           )}
+          {followError && <div className="error-banner" role="alert">{followError}</div>}
           <div className="grid-area" data-loading={loading ? "true" : undefined}>
             {error && (
               <div className="error-banner" role="alert">
@@ -393,11 +490,18 @@ export function TableView({ tab }: { tab: TableTab }) {
                 rowOffset={pageIndex * PAGE_SIZE}
                 sort={sort}
                 onHeaderClick={(name) => guardedLoad({ filter, sort: nextSort(sort, name), page: 0 })}
+                onSelectedCell={data.foreignKeys?.length ? (cell) => {
+                  setSelectedCell(cell && page.current ? { ...cell, page: page.current } : null);
+                } : undefined}
+                onCellMenu={editable || data.foreignKeys?.length ? openCellMenu : undefined}
                 editable={editable}
                 extraRows={extraRows}
               />
             )}
-            {menu}
+            {menuAt && menuItems.length > 0 && (
+              <ContextMenu x={menuAt.x} y={menuAt.y} items={menuItems}
+                onClose={() => setMenuAt(null)} onEscape={menuAt.focusGrid} />
+            )}
           </div>
           <div className="pending-wrap">
             <PendingBar
@@ -425,6 +529,7 @@ export function TableView({ tab }: { tab: TableTab }) {
             )}
           </div>
           <div className="table-footer">
+            {selectedActions.map((item) => <Button key={item.label} variant="secondary" label={item.label} onClick={item.onSelect} />)}
             <span>
               {filter && data ? `${rowCount} rows · filtered from ${formatCount(data.total)}` : `${rowCount} rows`}
               {extraRows > 0 && ` · ${extraRows} new`}

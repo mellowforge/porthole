@@ -1,6 +1,6 @@
-import { type ReactNode, useCallback, useEffect, useMemo, useState } from "react";
+import { useCallback, useMemo } from "react";
 import type { TablePage } from "../api/types";
-import { ContextMenu, type ContextMenuItem } from "../components/ContextMenu";
+import type { ContextMenuItem } from "../components/ContextMenu";
 import { useApp } from "../state/store";
 import type { DataGridProps } from "./DataGrid";
 import { cellType, rowTypes } from "./cells";
@@ -20,30 +20,24 @@ export const OTHER_READ_ONLY = "Values of this type can't be edited yet.";
 export const EMPTY_KEY_READ_ONLY = "Rows with an empty key can't be edited.";
 
 /**
- * The grid's `editable` callbacks and the cell context menu, over a fetched page and the tab's pending
+ * The grid's edit callbacks and menu items, over a fetched page and the tab's pending
  * changes. Grid rows past the fetched rows are the pending inserts, in order. `enabled` false gives
  * a read-only grid (`editable` undefined, no extra rows). `locked` (a save is running) keeps showing
- * the pending state but refuses every edit, context-menu action and ⌫, and closes an open context
- * menu; TableView also hides + Add row meanwhile.
+ * the pending state but refuses edits and ⌫. TableView closes the menu and hides + Add row meanwhile.
  */
 export function useTableEditing(
   tabId: string,
   data: TablePage | null,
   pending: PendingChanges,
   enabled: boolean,
-  locked = false,
-): { editable: Editable | undefined; extraRows: number; menu: ReactNode } {
+  locked: boolean,
+  onContextMenu: Editable["onContextMenu"],
+) {
   const editCell = useApp((s) => s.editCell);
   const revertCell = useApp((s) => s.revertCell);
   const toggleDeleteRow = useApp((s) => s.toggleDeleteRow);
   const editNewRow = useApp((s) => s.editNewRow);
   const removeNewRow = useApp((s) => s.removeNewRow);
-  const [menuAt, setMenuAt] = useState<{ row: number; col: number; x: number; y: number } | null>(null);
-  // A menu opened before the save started must not act on rows that are being written.
-  useEffect(() => {
-    if (locked) setMenuAt(null);
-  }, [locked]);
-
   // Each fetched row's key and its id among the pending changes (see `keyId`).
   const fetched = useMemo(
     () =>
@@ -106,7 +100,7 @@ export function useTableEditing(
       readOnlyColumn: (col) => locked || (data.columns[col]?.readOnly ?? true),
       readOnlyCell: (row, col) => (emptyKey(row) ? EMPTY_KEY_READ_ONLY : noEditType(row, col)),
       onEdit: (row, col, value) => !locked && setValue(row, col, value),
-      onContextMenu: (row, col, at) => !locked && setMenuAt({ row, col, ...at }),
+      onContextMenu,
       onDeleteRows: (rows) => {
         if (locked) return;
         // Resolve every row first: removing a new row shifts the ones after it. ⌫ only marks rows;
@@ -142,13 +136,7 @@ export function useTableEditing(
       }));
     };
     return { editable, menuItems };
-  }, [enabled, locked, data, pending, rowRef, tabId, editCell, editNewRow, revertCell, removeNewRow, toggleDeleteRow]);
+  }, [enabled, locked, onContextMenu, data, pending, rowRef, tabId, editCell, editNewRow, revertCell, removeNewRow, toggleDeleteRow]);
 
-  const items = ops && menuAt ? ops.menuItems(menuAt.row, menuAt.col) : [];
-  const menu =
-    menuAt && items.length > 0 ? (
-      <ContextMenu x={menuAt.x} y={menuAt.y} items={items} onClose={() => setMenuAt(null)} />
-    ) : null;
-
-  return { editable: ops?.editable, extraRows: ops ? pending.inserts.length : 0, menu };
+  return { editable: ops?.editable, extraRows: ops ? pending.inserts.length : 0, editMenuItems: ops?.menuItems };
 }

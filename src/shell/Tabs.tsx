@@ -1,9 +1,10 @@
+import { useLayoutEffect, useRef } from "react";
 import queryIcon from "../assets/icons/query.svg";
 import tableIcon from "../assets/icons/table.svg";
 import { hasQueryTabs } from "../connections/profile";
 import { type Tab, useApp } from "../state/store";
 
-const label = (t: Tab) => (t.kind === "query" ? t.title : t.table.name);
+const label = (t: Tab) => (t.kind === "query" ? t.title : (t.referenceLabel ?? t.table.name));
 
 export function Tabs() {
   const tabs = useApp((s) => s.tabs);
@@ -13,12 +14,23 @@ export function Tabs() {
   const newQueryTab = useApp((s) => s.newQueryTab);
   const queryTabs = useApp((s) => hasQueryTabs(s.active?.profile?.kind));
 
+  const selected = useRef<HTMLDivElement>(null);
+  const previousTabs = useRef(tabs);
+  useLayoutEffect(() => {
+    const tab = tabs.find((t) => t.id === activeTabId);
+    if (tab?.kind === "table" && tab.referenceLabel && !previousTabs.current.some((t) => t.id === tab.id)) {
+      selected.current?.focus();
+    }
+    previousTabs.current = tabs;
+  }, [tabs, activeTabId]);
+
   return (
     <div className="tabs" role="tablist">
       {tabs.map((t) => (
         <div
           key={t.id}
           className="tab"
+          ref={t.id === activeTabId ? selected : undefined}
           role="tab"
           tabIndex={0}
           aria-selected={t.id === activeTabId}

@@ -1,4 +1,4 @@
-import { DataEditor, GridCellKind } from "@glideapps/glide-data-grid";
+import { CompactSelection, DataEditor, GridCellKind } from "@glideapps/glide-data-grid";
 import type {
   CellClickedEventArgs,
   DataEditorRef,
@@ -25,7 +25,11 @@ export interface GridColumnInfo {
   dataType: string;
 }
 
+export interface GridPosition { row: number; col: number }
+
 export interface DataGridProps {
+  onSelectedCell?: (cell: GridPosition | null) => void;
+  onCellMenu?: (row: number, col: number, at: { x: number; y: number }, focusGrid: () => void) => void;
   columns: GridColumnInfo[];
   rows: (string | null)[][];
   /** Number of rows on earlier pages, used for the row-number column. */
@@ -147,6 +151,8 @@ export function DataGrid({
   rowOffset,
   sort = null,
   onHeaderClick,
+  onSelectedCell,
+  onCellMenu,
   editable,
   extraRows = 0,
 }: DataGridProps) {
@@ -160,6 +166,13 @@ export function DataGrid({
   // Editable grids use Glide's row markers (clickable, so whole rows can be selected and deleted);
   // read-only grids keep a plain row-number column at index 0.
   const first = editable ? 0 : 1;
+  const [selection, setSelection] = useState<GridSelection>(() => ({
+    rows: CompactSelection.empty(), columns: CompactSelection.empty(),
+  }));
+  const selectedPosition = (s: GridSelection) => {
+    const cell = s.current?.cell;
+    return cell && cell[0] >= first ? { row: cell[1], col: cell[0] - first } : null;
+  };
   const totalRows = rows.length + (editable ? extraRows : 0);
 
   const gridColumns = useMemo<GridColumn[]>(
@@ -237,12 +250,14 @@ export function DataGrid({
 
   const onCellContextMenu = useCallback(
     ([col, row]: Item, e: CellClickedEventArgs) => {
-      if (!editable || col < 0) return;
+      if ((!editable && !onCellMenu) || col < first) return;
       e.preventDefault();
       // `bounds` is the cell in viewport coordinates and `localEvent*` the pointer inside it.
-      editable.onContextMenu(row, col, { x: e.bounds.x + e.localEventX, y: e.bounds.y + e.localEventY });
+      const at = { x: e.bounds.x + e.localEventX, y: e.bounds.y + e.localEventY };
+      if (onCellMenu) onCellMenu(row, col - first, at, () => ref.current?.focus());
+      else editable?.onContextMenu(row, col - first, at);
     },
-    [editable],
+    [editable, first, onCellMenu],
   );
 
   // A read-only cell's note, under the cell (Glide draws cells on a canvas, so they have no `title`).
@@ -292,6 +307,19 @@ export function DataGrid({
           const c = columns[col - first];
           if (c) onHeaderClick?.(c.name);
         }}
+        gridSelection={onSelectedCell ? selection : undefined}
+        onGridSelectionChange={onSelectedCell && ((next) => {
+          setSelection(next);
+          onSelectedCell(selectedPosition(next));
+        })}
+        onCellContextMenu={editable || onCellMenu ? onCellContextMenu : undefined}
+        onKeyDown={onCellMenu && ((e) => {
+          const cell = selectedPosition(selection);
+          if (!cell || !e.bounds || !(e.key === "ContextMenu" || (e.shiftKey && e.key === "F10"))) return;
+          e.cancel();
+          e.preventDefault();
+          onCellMenu(cell.row, cell.col, { x: e.bounds.x, y: e.bounds.y + e.bounds.height }, () => ref.current?.focus());
+        })}
         onColumnResize={(col, newSize) => {
           if (col.id && col.id !== "__row") setWidths((w) => ({ ...w, [col.id as string]: newSize }));
         }}
@@ -308,7 +336,6 @@ export function DataGrid({
               getRowThemeOverride,
               drawCell,
               onCellEdited,
-              onCellContextMenu,
               onDelete,
               onItemHovered,
             }
