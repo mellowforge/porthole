@@ -33,7 +33,7 @@ function readPublicKey(encodedKey) {
 }
 
 // Tauri's signer emits a prehashed Minisign signature. Verify both its archive
-// signature and its trusted comment against the key actually embedded in the build.
+// signature and its trusted comment against the key from the build overlay.
 async function verifyArchive(archive, signatureText, key, version) {
   const [, signatureData, comment, globalData] =
     decodeTauriText(signatureText).split(/\r?\n/);
@@ -46,7 +46,7 @@ async function verifyArchive(archive, signatureText, key, version) {
     globalSignature.length !== 64 ||
     !comment?.startsWith(commentPrefix)
   ) {
-    throw new Error("Updater signature does not match the embedded public key or is invalid.");
+    throw new Error("Updater signature does not match the build overlay public key or is invalid.");
   }
 
   const publicKey = createPublicKey({

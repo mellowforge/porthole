@@ -104,6 +104,36 @@ fn only_accepts_newer_stable_versions() {
     }
 }
 
+#[test]
+fn failed_rollback_explains_how_to_recover_the_previous_app() {
+    let backup = PathBuf::from("/Applications/Porthole (previous version).app");
+    let destination = PathBuf::from("/Applications/Porthole.app");
+    let error = UpdateError::installation_failure(
+        tauri_plugin_updater::Error::PreviousAppNotRestored(backup.clone()),
+        destination.clone(),
+    );
+
+    let message = error.to_string();
+    assert!(message.contains(backup.to_str().unwrap()), "{message}");
+    assert!(message.contains(destination.to_str().unwrap()), "{message}");
+    assert!(message.contains("Move the saved app"), "{message}");
+    assert!(message.contains("install the latest DMG"), "{message}");
+}
+
+#[cfg(debug_assertions)]
+struct FeedArtifact {
+    public_key: &'static str,
+    signature: &'static str,
+    platform: Option<&'static str>,
+}
+
+#[cfg(debug_assertions)]
+const SIGNED_ARTIFACT: FeedArtifact = FeedArtifact {
+    public_key: FIXTURE_KEY,
+    signature: SIGNATURE,
+    platform: Some("macos-universal"),
+};
+
 #[cfg(debug_assertions)]
 struct Feed {
     app: tauri::App<MockRuntime>,
@@ -121,9 +151,17 @@ impl Drop for Feed {
 #[cfg(debug_assertions)]
 impl Feed {
     async fn start(checks: &[(u16, &str)], archive: &'static [u8]) -> Self {
+        Self::start_with_artifact(checks, archive, SIGNED_ARTIFACT).await
+    }
+
+    async fn start_with_artifact(
+        checks: &[(u16, &str)],
+        archive: &'static [u8],
+        artifact: FeedArtifact,
+    ) -> Self {
         let root = tempfile::tempdir().unwrap();
         std::fs::create_dir_all(root.path().join("Fixture.app/Contents/MacOS")).unwrap();
-        Self::serve(root, checks, archive).await
+        Self::serve(root, checks, archive, artifact).await
     }
 
     // Each entry provides the status and announced version for one check request.
@@ -131,25 +169,27 @@ impl Feed {
         root: tempfile::TempDir,
         checks: &[(u16, &str)],
         archive: &'static [u8],
+        artifact: FeedArtifact,
     ) -> Self {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let base = format!("http://{}", listener.local_addr().unwrap());
         let mut config = plugin_config(&format!("{base}/latest.json"));
         config["dangerousInsecureTransportProtocol"] = json!(true);
+        config["pubkey"] = json!(artifact.public_key.trim());
         let executable = root.path().join("Fixture.app/Contents/MacOS/Fixture");
         let app = app(true, Some(config), Some(&executable));
         let manifest = |version: &str| {
-            json!({
-                "version": version,
-                "platforms": {
-                    "macos-universal": {
-                        "url": format!("{base}/fixture.app.tar.gz"),
-                        "signature": SIGNATURE.trim()
-                    }
+            let package = json!({
+                "url": format!("{base}/fixture.app.tar.gz"),
+                "signature": artifact.signature.trim()
+            });
+            let manifest = match artifact.platform {
+                Some(platform) => json!({"version": version, "platforms": {platform: package}}),
+                None => {
+                    json!({"version": version, "url": package["url"], "signature": package["signature"]})
                 }
-            })
-            .to_string()
-            .into_bytes()
+            };
+            manifest.to_string().into_bytes()
         };
         let mut checks = checks
             .iter()
@@ -262,9 +302,48 @@ async fn rejects_an_archive_whose_bytes_fail_verification() {
     let available = feed.check().await.unwrap().unwrap();
     assert!(matches!(
         available.download(|_, _| {}).await,
-        Err(UpdateError::Download(_))
+        Err(UpdateError::Download(
+            tauri_plugin_updater::Error::Minisign(minisign_verify::Error::InvalidSignature)
+        ))
     ));
     assert!(feed.check().await.unwrap().is_none());
+}
+
+#[tokio::test]
+#[cfg(debug_assertions)]
+async fn rejects_an_archive_with_a_valid_but_versionless_signature() {
+    let artifact = FeedArtifact {
+        public_key: include_str!("fixtures/fixture-versionless.pub"),
+        signature: include_str!("fixtures/fixture-versionless.app.tar.gz.sig"),
+        ..SIGNED_ARTIFACT
+    };
+    let feed = Feed::start_with_artifact(&[(200, "2.0.0")], ARCHIVE, artifact).await;
+    let available = feed.check().await.unwrap().unwrap();
+
+    assert!(matches!(
+        available.download(|_, _| {}).await,
+        Err(UpdateError::Download(
+            tauri_plugin_updater::Error::MissingSignedVersion
+        ))
+    ));
+}
+
+#[tokio::test]
+#[cfg(debug_assertions)]
+async fn rejects_static_and_dynamic_manifests_without_the_universal_archive() {
+    for platform in [Some("darwin-aarch64"), None] {
+        let artifact = FeedArtifact {
+            platform,
+            ..SIGNED_ARTIFACT
+        };
+        let feed = Feed::start_with_artifact(&[(200, "2.0.0")], ARCHIVE, artifact).await;
+        let result = feed.check().await;
+
+        assert!(
+            matches!(result, Err(UpdateError::MissingUniversalArchive)),
+            "{platform:?}"
+        );
+    }
 }
 
 #[tokio::test]
@@ -340,7 +419,7 @@ async fn updates_the_canonical_bundle_behind_a_symlink() {
     std::fs::create_dir_all(bundle.join("Contents/MacOS")).unwrap();
     std::os::unix::fs::symlink(&bundle, &alias).unwrap();
 
-    let feed = Feed::serve(root, &[(200, "2.0.0")], ARCHIVE).await;
+    let feed = Feed::serve(root, &[(200, "2.0.0")], ARCHIVE, SIGNED_ARTIFACT).await;
     let available = feed.check().await.unwrap().unwrap();
     let verified = available.download(|_, _| {}).await.unwrap();
     let _installed = tokio::task::spawn_blocking(move || verified.install())

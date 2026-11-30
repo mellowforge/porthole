@@ -39,6 +39,27 @@ pub(crate) enum UpdateError {
     Download(#[source] tauri_plugin_updater::Error),
     #[error("Could not install the update. Try again or install the latest DMG.")]
     Install(#[source] tauri_plugin_updater::Error),
+    #[error(
+        "Could not install the update or restore the previous app. Move the saved app from {backup} back to {destination}, or install the latest DMG."
+    )]
+    PreviousAppNotRestored {
+        backup: PathBuf,
+        destination: PathBuf,
+    },
+}
+
+impl UpdateError {
+    fn installation_failure(error: tauri_plugin_updater::Error, destination: PathBuf) -> Self {
+        match error {
+            tauri_plugin_updater::Error::PreviousAppNotRestored(backup) => {
+                Self::PreviousAppNotRestored {
+                    backup,
+                    destination,
+                }
+            }
+            error => Self::Install(error),
+        }
+    }
 }
 
 pub(crate) fn register<R: Runtime>(app: &AppHandle<R>) -> tauri::Result<()> {
@@ -205,7 +226,10 @@ impl UpdateService {
             })
             .build()
             .map_err(UpdateError::Check)?;
-        let update = updater.check().await.map_err(UpdateError::Check)?;
+        let update = updater.check().await.map_err(|error| match error {
+            tauri_plugin_updater::Error::TargetNotFound(_) => UpdateError::MissingUniversalArchive,
+            error => UpdateError::Check(error),
+        })?;
         let Some(update) = update else {
             return Ok(None);
         };
@@ -277,7 +301,7 @@ impl VerifiedUpdate {
         self.bundle.ensure_current()?;
         self.update
             .install(self.bytes)
-            .map_err(UpdateError::Install)?;
+            .map_err(|error| UpdateError::installation_failure(error, self.bundle.path))?;
         Ok(InstalledUpdate {
             _flight: self.flight,
         })

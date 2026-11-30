@@ -25,6 +25,7 @@ chmod 700 "$FIXTURE/keys"
 mkdir "$RELEASE_TEST_CAPTURE"
 export PATH="$FAKES:$PATH"
 export TAURI_SIGNING_PRIVATE_KEY_PASSWORD="should-not-be-inherited"
+unset CARGO_TARGET_DIR
 
 cat > "$FAKES/npm" <<'SH'
 #!/usr/bin/env bash
@@ -38,7 +39,11 @@ if [[ "${1:-}" == --config ]]; then
 fi
 [[ "$*" == '-- --locked' ]]
 # Start with a signed but unstapled bundle and preserve a relative symlink.
-app="src-tauri/target/universal-apple-darwin/release/bundle/macos/Porthole.app"
+# The build output follows Cargo's target directory, relative to src-tauri when needed.
+target_dir="${CARGO_TARGET_DIR:-target}"
+printf '%s\n' "$target_dir" > "$RELEASE_TEST_CAPTURE/target-dir"
+[[ "$target_dir" == /* ]] || target_dir="src-tauri/$target_dir"
+app="$target_dir/universal-apple-darwin/release/bundle/macos/Porthole.app"
 mkdir -p "$app"/Contents/{MacOS,Resources}
 version="$(node -p 'require("./src-tauri/tauri.conf.json").version')"
 /usr/libexec/PlistBuddy -c 'Add :CFBundleExecutable string porthole' \
@@ -173,6 +178,15 @@ if [[ "${RELEASE_TEST_FAILURE:-}" == tamper ]]; then
   printf 'tampered after signing' >> "$5"
 elif [[ "${RELEASE_TEST_FAILURE:-}" == signature-utf8 ]]; then
   corrupt-updater-utf8 "$5.sig"
+elif [[ "${RELEASE_TEST_FAILURE:-}" == trusted-comment ]]; then
+  node - "$5.sig" <<'JS'
+const { readFileSync, writeFileSync } = require("node:fs");
+const path = process.argv[2];
+const lines = Buffer.from(readFileSync(path, "utf8").trim(), "base64").toString().split("\n");
+const [metadata, ...fields] = lines[2].split("\t");
+lines[2] = [metadata + "0", ...fields].join("\t");
+writeFileSync(path, Buffer.from(lines.join("\n")).toString("base64"));
+JS
 fi
 SH
 chmod +x "$FAKES"/* "$REPO/node_modules/.bin/tauri"
@@ -186,7 +200,12 @@ fail() {
 }
 
 run_release() {
-  rm -rf "$REPO/src-tauri/target"
+  rm -rf "$REPO/src-tauri/target" "$REPO/src-tauri/custom target"
+  if [[ -n "${RELEASE_TEST_STALE_APP:-}" ]]; then
+    local stale="$REPO/src-tauri/target/universal-apple-darwin/release/bundle/macos/Porthole.app"
+    ditto "$RELEASE_TEST_STALE_APP" "$stale"
+    touch "$stale/Contents/leftover-build"
+  fi
   rm -f "$RELEASE_TEST_CAPTURE"/{overlay.json,events,build-credential}
   (cd "$REPO" && bash -x scripts/release.sh "$@") >"$FIXTURE/release.log" 2>&1
 }
@@ -249,14 +268,21 @@ done
 ! grep -qF "$RELEASE_TEST_PASSWORD" "$FIXTURE/release.log" || fail "password reached release output"
 expect_clean_work
 
+CARGO_TARGET_DIR='custom target' RELEASE_TEST_STALE_APP="$OUT/Porthole.app" run_release ||
+  fail "release with a custom Cargo target directory failed"
+[[ ! -e "$OUT/Porthole.app/Contents/leftover-build" ]] || fail "release used a stale default-target app"
+[[ "$(cat "$RELEASE_TEST_CAPTURE/target-dir")" == "$REPO/src-tauri/custom target" ]] ||
+  fail "build did not receive an absolute Cargo target directory"
+expect_clean_work
+
 touch "$OUT/previous-release"
-for failure in staple codesign x86_64 arm64 signer version tamper hardlink signature-utf8 move; do
+for failure in staple codesign x86_64 arm64 signer version tamper trusted-comment hardlink signature-utf8 move; do
   if RELEASE_TEST_FAILURE="$failure" run_release; then
     fail "$failure failure was accepted"
   fi
-  if [[ "$failure" == tamper ]]; then
+  if [[ "$failure" == tamper || "$failure" == trusted-comment ]]; then
     grep -q 'Updater archive signature verification failed' "$FIXTURE/release.log" ||
-      fail "tampering failed for the wrong reason"
+      fail "$failure failed for the wrong reason"
   fi
   if [[ "$failure" == hardlink ]]; then
     grep -q 'updater archives cannot contain hard links' "$FIXTURE/release.log" ||
@@ -282,7 +308,7 @@ cp "$FIXTURE/keys/other.key.pub" "$PORTHOLE_UPDATER_PRIVATE_KEY_PATH.pub"
 if run_release; then
   fail "a mismatched signing key was accepted"
 fi
-grep -q 'Updater signature does not match the embedded public key' "$FIXTURE/release.log" ||
+grep -q 'Updater signature does not match the build overlay public key' "$FIXTURE/release.log" ||
   fail "mismatched signing key failed for the wrong reason"
 mv "$FIXTURE/keys/matching.pub" "$PORTHOLE_UPDATER_PRIVATE_KEY_PATH.pub"
 [[ -f "$OUT/previous-release" ]] || fail "mismatched key replaced the previous release"
@@ -306,7 +332,12 @@ fi
 expect_clean_work
 
 # Neither provisioning credentials nor an updater overlay is needed for a local build.
+# The Cargo package table does not have to be the first table in the manifest.
+{ printf '[workspace]\n\n'; cat "$REPO/src-tauri/Cargo.toml"; } > "$FIXTURE/Cargo.toml"
+cp "$FIXTURE/Cargo.toml" "$REPO/src-tauri/Cargo.toml"
 PORTHOLE_UPDATER_PRIVATE_KEY_PATH= run_release --skip-notarize || fail "local build failed"
+[[ "$(cat "$RELEASE_TEST_CAPTURE/target-dir")" == "$REPO/src-tauri/target" ]] ||
+  fail "local build did not use the default Cargo cache"
 [[ ! -e "$RELEASE_TEST_CAPTURE/overlay.json" && ! -e "$RELEASE_TEST_CAPTURE/events" ]] ||
   fail "skip-notarize used updater configuration or release signing"
 [[ ! -e "$RELEASE_TEST_CAPTURE/build-credential" ]] || fail "local build received a signer credential"

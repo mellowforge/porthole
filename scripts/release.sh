@@ -1,15 +1,16 @@
 #!/usr/bin/env bash
 #
 # Builds the signed, notarized universal macOS release into release/<version>/.
-# Everything is assembled in a work directory and moved there only at the very
-# end, so a failed run leaves an earlier release/<version>/ as it was.
+# A failure before promotion leaves the previous release in place. If promotion
+# fails, cleanup attempts to restore the previous release and reports its path
+# if the restore also fails.
 #
 #   scripts/release.sh [--skip-notarize]
 #
 # --skip-notarize stages a local build under release/<version>-local/ with an
 # *_UNNOTARIZED.dmg for trying out the build.
 #
-# Needs the Developer ID certificate in Keychain. Stable releases also need the
+# Both modes need the Developer ID certificate in Keychain. Stable releases also need the
 # notarytool profile, updater passphrase in Keychain, and an absolute
 # PORTHOLE_UPDATER_PRIVATE_KEY_PATH with a companion <path>.pub file.
 
@@ -70,7 +71,8 @@ const { readFileSync } = require("node:fs");
 const version = process.argv[2];
 const read = (path) => readFileSync(path, "utf8");
 const npmLock = JSON.parse(read("package-lock.json"));
-const cargoPackage = read("src-tauri/Cargo.toml").split(/^\[/m)[1];
+const cargoPackage = read("src-tauri/Cargo.toml").split(/^(?=\[)/m)
+  .find((entry) => /^\[package\][ \t]*(?:#.*)?\r?$/m.test(entry));
 const cargoLockPackage = read("src-tauri/Cargo.lock").split(/^\[\[package\]\]/m)
   .find((entry) => /^name = "porthole"$/m.test(entry));
 const cargoVersion = (entry) => entry?.match(/^version = "([^"]+)"$/m)?.[1];
@@ -93,7 +95,13 @@ OUT="release/$VERSION"
 if [[ "$NOTARIZE" == 0 ]]; then
   OUT="$OUT-local"
 fi
-BUILT_APP="src-tauri/target/$TARGET/release/bundle/macos/$PRODUCT.app"
+# Tauri finds the bundle directory through Cargo metadata. Use the same absolute
+# path here and for the build, resolving relative overrides from Cargo's directory.
+CARGO_TARGET_DIR="${CARGO_TARGET_DIR:-target}"
+if [[ "$CARGO_TARGET_DIR" != /* ]]; then
+  CARGO_TARGET_DIR="$(pwd -P)/src-tauri/$CARGO_TARGET_DIR"
+fi
+BUILT_APP="$CARGO_TARGET_DIR/$TARGET/release/bundle/macos/$PRODUCT.app"
 
 # Captured first: with pipefail, `grep -q` closing the pipe early would make
 # `security` fail and report a present identity as missing.
@@ -113,7 +121,8 @@ fi
 # Inside release/ so that the final move is a rename on the same volume.
 mkdir -p release
 LOCK="$PWD/release/.build-lock"
-mkdir "$LOCK" || die "another release build is using release/"
+mkdir "$LOCK" || die "could not acquire the release lock at $LOCK.
+If no release build is running, check release/.work-*/previous for a saved release before removing the lock."
 WORK=""
 cleanup() {
   if [[ -n "$WORK" ]]; then
@@ -140,6 +149,7 @@ BUILD_ARGS=(--target "$TARGET" --bundles app)
 if [[ "$NOTARIZE" == 1 ]]; then
   DMG="$STAGE/$ASSET_BASE.dmg"
   ARCHIVE="$STAGE/$ASSET_BASE.app.tar.gz"
+  MANIFEST="$STAGE/latest.json"
   OVERLAY="$WORK/tauri.updater.json"
   [[ "${PORTHOLE_UPDATER_PRIVATE_KEY_PATH:-}" == /* ]] ||
     die "set PORTHOLE_UPDATER_PRIVATE_KEY_PATH to an absolute path outside the repository"
@@ -253,7 +263,7 @@ build_updater_archive() {
   xcrun stapler validate "$extracted_app"
 
   sign_updater_archive
-  node scripts/release-updater.mjs manifest "$OVERLAY" "$ARCHIVE" "$VERSION" "$STAGE/latest.json"
+  node scripts/release-updater.mjs manifest "$OVERLAY" "$ARCHIVE" "$VERSION" "$MANIFEST"
 }
 
 echo "==> Building $PRODUCT $VERSION for $TARGET"
@@ -262,7 +272,8 @@ echo "==> Building $PRODUCT $VERSION for $TARGET"
 unset APPLE_ID APPLE_PASSWORD APPLE_TEAM_ID APPLE_API_KEY APPLE_API_KEY_PATH \
   APPLE_API_ISSUER APPLE_CERTIFICATE APPLE_CERTIFICATE_PASSWORD
 # Only the app: a DMG made at this point would hold the app before stapling.
-APPLE_SIGNING_IDENTITY="$IDENTITY" npm run tauri build -- "${BUILD_ARGS[@]}" -- --locked
+CARGO_TARGET_DIR="$CARGO_TARGET_DIR" APPLE_SIGNING_IDENTITY="$IDENTITY" \
+  npm run tauri build -- "${BUILD_ARGS[@]}" -- --locked
 
 [[ -d "$BUILT_APP" ]] || die "build finished without producing $BUILT_APP"
 ditto "$BUILT_APP" "$APP"
@@ -302,13 +313,13 @@ if [[ "$NOTARIZE" == 1 ]]; then
   build_updater_archive
   (
     cd "$STAGE"
-    shasum -a 256 "$ASSET_BASE.dmg" "$ASSET_BASE.app.tar.gz" "$ASSET_BASE.app.tar.gz.sig" latest.json >SHA256SUMS.txt
+    shasum -a 256 "${DMG##*/}" "${ARCHIVE##*/}" "${ARCHIVE##*/}.sig" "${MANIFEST##*/}" >SHA256SUMS.txt
     shasum -a 256 -c SHA256SUMS.txt
   )
 fi
 
-# The very last step. The old release is only set aside until the new one is in
-# place, and comes back if the move fails.
+# Set the old release aside for promotion. The EXIT trap attempts to put it back
+# if the move fails.
 if [[ -e "$OUT" ]]; then
   mv "$OUT" "$WORK/previous"
 fi
