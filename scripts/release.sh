@@ -9,15 +9,17 @@
 # --skip-notarize is for trying out a build: the DMG is named *_UNNOTARIZED.dmg,
 # no checksum file is written, and the result must not be shipped.
 #
-# Needs the Developer ID certificate in the keychain and, unless --skip-notarize
-# is given, a notarytool keychain profile. No credential is read from this
-# repository or from the environment.
+# Needs the Developer ID certificate in Keychain. Stable releases also need the
+# notarytool profile, updater passphrase in Keychain, and an absolute
+# PORTHOLE_UPDATER_PRIVATE_KEY_PATH with a companion <path>.pub file.
 
 set -euo pipefail
 
 IDENTITY="Developer ID Application: Konstantin Penzin (9R2KGM7B52)"
 TEAM_ID="9R2KGM7B52"
 NOTARY_PROFILE="porthole-notary"
+UPDATER_KEYCHAIN_SERVICE="io.github.mellowforge.porthole.updater"
+UPDATER_KEYCHAIN_ACCOUNT="signing-key"
 TARGET="universal-apple-darwin"
 
 die() {
@@ -45,6 +47,9 @@ for arg in "$@"; do
 done
 
 cd "$(dirname "$0")/.."
+# Use only the controlled release overlay and the Keychain signing passphrase.
+unset TAURI_CONFIG TAURI_SIGNING_PRIVATE_KEY TAURI_SIGNING_PRIVATE_KEY_PATH \
+  TAURI_SIGNING_PRIVATE_KEY_PASSWORD TAURI_PRIVATE_KEY TAURI_PRIVATE_KEY_PATH TAURI_PRIVATE_KEY_PASSWORD
 
 config_value() {
   node -p "require('./src-tauri/tauri.conf.json').$1"
@@ -54,6 +59,35 @@ VERSION="$(config_value version)"
 PRODUCT="$(config_value productName)"
 [[ "$VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+([-+][0-9A-Za-z.-]+)?$ ]] ||
   die "unexpected version in src-tauri/tauri.conf.json: $VERSION"
+
+if [[ "$NOTARIZE" == 1 ]]; then
+  [[ "$VERSION" =~ ^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$ ]] ||
+    die "updater releases require a stable major.minor.patch version"
+fi
+
+node - "$VERSION" <<'JS'
+const { readFileSync } = require("node:fs");
+const version = process.argv[2];
+const read = (path) => readFileSync(path, "utf8");
+const npmLock = JSON.parse(read("package-lock.json"));
+const cargoPackage = read("src-tauri/Cargo.toml").split(/^\[/m)[1];
+const cargoLockPackage = read("src-tauri/Cargo.lock").split(/^\[\[package\]\]/m)
+  .find((entry) => /^name = "porthole"$/m.test(entry));
+const cargoVersion = (entry) => entry?.match(/^version = "([^"]+)"$/m)?.[1];
+
+for (const [path, value] of [
+  ["package.json", JSON.parse(read("package.json")).version],
+  ["package-lock.json", npmLock.version],
+  ["package-lock.json root package", npmLock.packages?.[""]?.version],
+  ["src-tauri/Cargo.toml", cargoVersion(cargoPackage)],
+  ["src-tauri/Cargo.lock root package", cargoVersion(cargoLockPackage)],
+]) {
+  if (value !== version) {
+    console.error(`error: ${path} version must match src-tauri/tauri.conf.json (${version})`);
+    process.exitCode = 1;
+  }
+}
+JS
 
 OUT="release/$VERSION"
 BUILT_APP="src-tauri/target/$TARGET/release/bundle/macos/$PRODUCT.app"
@@ -75,16 +109,61 @@ fi
 
 # Inside release/ so that the final move is a rename on the same volume.
 mkdir -p release
+LOCK="$PWD/release/.build-lock"
+mkdir "$LOCK" || die "another release build is using release/"
+WORK=""
+cleanup() {
+  if [[ -n "$WORK" ]]; then
+    if [[ -e "$WORK/previous" && ! -e "$OUT" ]] && ! mv "$WORK/previous" "$OUT"; then
+      echo "error: the previous release is still at $WORK/previous" >&2
+      rmdir "$LOCK"
+      return
+    fi
+    rm -rf "$WORK"
+  fi
+  rmdir "$LOCK"
+}
+trap cleanup EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM
 WORK="$(mktemp -d "$PWD/release/.work-XXXXXX")"
-trap 'rm -rf "$WORK"' EXIT
 
 STAGE="$WORK/out"
 mkdir "$STAGE"
-APP="$STAGE/$PRODUCT.app"
+APP_NAME="$PRODUCT.app"
+APP="$STAGE/$APP_NAME"
+ASSET_BASE="${PRODUCT}_${VERSION}_universal"
+BUILD_ARGS=(--target "$TARGET" --bundles app)
 if [[ "$NOTARIZE" == 1 ]]; then
-  DMG="$STAGE/${PRODUCT}_${VERSION}_universal.dmg"
+  DMG="$STAGE/$ASSET_BASE.dmg"
+  ARCHIVE="$STAGE/$ASSET_BASE.app.tar.gz"
+  OVERLAY="$WORK/tauri.updater.json"
+  [[ "${PORTHOLE_UPDATER_PRIVATE_KEY_PATH:-}" == /* ]] ||
+    die "set PORTHOLE_UPDATER_PRIVATE_KEY_PATH to an absolute path outside the repository"
+  UPDATER_KEY="$(node - "$PORTHOLE_UPDATER_PRIVATE_KEY_PATH" <<'JS'
+const { realpathSync, statSync } = require("node:fs");
+try {
+  const path = realpathSync(process.argv[2]);
+  const { mode, uid } = statSync(path);
+  if ((mode & 0o170000) !== 0o100000 || (mode & 0o077) !== 0 || uid !== process.getuid()) {
+    process.exit(1);
+  }
+  process.stdout.write(path);
+} catch {
+  process.exit(1);
+}
+JS
+  )" || die "the updater private key must be a regular owner-only file"
+  case "$UPDATER_KEY" in
+    "$(pwd -P)"/*) die "keep the updater private key outside the repository" ;;
+  esac
+  if git -C "$(dirname "$UPDATER_KEY")" rev-parse --git-dir >/dev/null 2>&1; then
+    die "keep the updater private key outside Git repositories"
+  fi
+  node scripts/release-updater.mjs overlay "$UPDATER_KEY.pub" "$OVERLAY"
+  BUILD_ARGS+=(--config "$OVERLAY")
 else
-  DMG="$STAGE/${PRODUCT}_${VERSION}_universal_UNNOTARIZED.dmg"
+  DMG="$STAGE/${ASSET_BASE}_UNNOTARIZED.dmg"
 fi
 
 json_field() {
@@ -120,26 +199,70 @@ staple() {
   xcrun stapler validate "$1"
 }
 
+verify_app() {
+  local app="$1" plist executable app_version signature arch
+  plist="$app/Contents/Info.plist"
+  codesign --verify --deep --strict "$app"
+  signature="$(codesign -dv --verbose=4 "$app" 2>&1)"
+  grep -q '^Timestamp=' <<<"$signature" || die "$app has no secure timestamp"
+  app_version="$(/usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' "$plist")"
+  [[ "$app_version" == "$VERSION" ]] || die "$app has version $app_version, expected $VERSION"
+  executable="$(/usr/libexec/PlistBuddy -c 'Print :CFBundleExecutable' "$plist")"
+  for arch in x86_64 arm64; do
+    lipo "$app/Contents/MacOS/$executable" -verify_arch "$arch" ||
+      die "$executable has no $arch slice"
+  done
+}
+
+sign_updater_archive() (
+  # Keep the passphrase out of the parent environment, argv, and trace output.
+  set +x
+  local password
+  password="$(security find-generic-password -s "$UPDATER_KEYCHAIN_SERVICE" \
+    -a "$UPDATER_KEYCHAIN_ACCOUNT" -w 2>/dev/null)" ||
+    die "no updater signing passphrase in Keychain for $UPDATER_KEYCHAIN_SERVICE / $UPDATER_KEYCHAIN_ACCOUNT"
+  [[ -n "$password" ]] || die "the updater signing passphrase is empty"
+  TAURI_SIGNING_PRIVATE_KEY_PATH="$UPDATER_KEY" TAURI_SIGNING_PRIVATE_KEY_PASSWORD="$password" \
+    ./node_modules/.bin/tauri signer sign --app-version "$VERSION" "$ARCHIVE" </dev/null >/dev/null 2>&1 ||
+    die "updater signing failed; check the protected key and its Keychain passphrase"
+)
+
+build_updater_archive() {
+  local extracted_app="$WORK/extracted/$APP_NAME"
+  echo "==> Packaging and verifying $(basename "$ARCHIVE")"
+  # Tauri's installer strips the first path component and does not unpack
+  # AppleDouble sidecars or extended attributes as macOS metadata.
+  COPYFILE_DISABLE=1 tar -czf "$ARCHIVE" --no-mac-metadata --no-xattrs --no-acls --no-fflags \
+    -C "$STAGE" "$APP_NAME"
+  tar -tzf "$ARCHIVE" | awk -F / -v app="$APP_NAME" '
+    $1 != app { bad = 1 }
+    $0 == (app "/") { root = 1 }
+    { for (i = 2; i <= NF; i++) if ($i == "." || $i == ".." || $i ~ /^\._/) bad = 1 }
+    END { exit (bad || !root) }
+  ' || die "updater archive must have only one app bundle at its root"
+  mkdir -p "$extracted_app"
+  COPYFILE_DISABLE=1 tar -xzf "$ARCHIVE" --strip-components 1 -C "$extracted_app"
+  diff -qr "$APP" "$extracted_app"
+  verify_app "$extracted_app"
+  xcrun stapler validate "$extracted_app"
+
+  sign_updater_archive
+  node scripts/release-updater.mjs manifest "$OVERLAY" "$ARCHIVE" "$VERSION" "$STAGE/latest.json"
+}
+
 echo "==> Building $PRODUCT $VERSION for $TARGET"
 # Tauri notarizes on its own when these are set, and cannot use a notarytool
 # profile. The app is notarized below instead.
 unset APPLE_ID APPLE_PASSWORD APPLE_TEAM_ID APPLE_API_KEY APPLE_API_KEY_PATH \
   APPLE_API_ISSUER APPLE_CERTIFICATE APPLE_CERTIFICATE_PASSWORD
 # Only the app: a DMG made at this point would hold the app before stapling.
-APPLE_SIGNING_IDENTITY="$IDENTITY" npm run tauri build -- --target "$TARGET" --bundles app
+APPLE_SIGNING_IDENTITY="$IDENTITY" npm run tauri build -- "${BUILD_ARGS[@]}" -- --locked
 
 [[ -d "$BUILT_APP" ]] || die "build finished without producing $BUILT_APP"
 ditto "$BUILT_APP" "$APP"
 
 echo "==> Checking the app"
-codesign --verify --deep --strict "$APP"
-signature="$(codesign -dv --verbose=4 "$APP" 2>&1)"
-grep -q '^Timestamp=' <<<"$signature" || die "$APP has no secure timestamp"
-executable="$(/usr/libexec/PlistBuddy -c 'Print :CFBundleExecutable' "$APP/Contents/Info.plist")"
-for arch in x86_64 arm64; do
-  lipo "$APP/Contents/MacOS/$executable" -verify_arch "$arch" ||
-    die "$executable has no $arch slice"
-done
+verify_app "$APP"
 
 if [[ "$NOTARIZE" == 1 ]]; then
   ditto -c -k --keepParent "$APP" "$WORK/$PRODUCT.zip"
@@ -170,7 +293,12 @@ if [[ "$NOTARIZE" == 1 ]]; then
   echo "==> Verifying the stapled app and the DMG"
   codesign --verify --deep --strict "$APP"
   spctl -a -t open --context context:primary-signature "$DMG"
-  (cd "$STAGE" && shasum -a 256 "$(basename "$DMG")" >SHA256SUMS.txt)
+  build_updater_archive
+  (
+    cd "$STAGE"
+    shasum -a 256 "$ASSET_BASE.dmg" "$ASSET_BASE.app.tar.gz" "$ASSET_BASE.app.tar.gz.sig" latest.json >SHA256SUMS.txt
+    shasum -a 256 -c SHA256SUMS.txt
+  )
 fi
 
 # The very last step. The old release is only set aside until the new one is in
@@ -178,12 +306,7 @@ fi
 if [[ -e "$OUT" ]]; then
   mv "$OUT" "$WORK/previous"
 fi
-if ! mv "$STAGE" "$OUT"; then
-  if [[ -e "$WORK/previous" ]]; then
-    mv "$WORK/previous" "$OUT"
-  fi
-  die "could not move the build to $OUT"
-fi
+mv "$STAGE" "$OUT" || die "could not move the build to $OUT"
 
 echo "==> Done: $OUT"
 ls -1 "$OUT"
