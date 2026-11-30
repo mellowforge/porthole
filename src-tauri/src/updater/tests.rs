@@ -21,7 +21,11 @@ fn plugin_config(endpoint: &str) -> serde_json::Value {
     })
 }
 
-fn app(configured: bool, config: Option<serde_json::Value>) -> tauri::App<MockRuntime> {
+fn app(
+    configured: bool,
+    config: Option<serde_json::Value>,
+    executable: Option<&Path>,
+) -> tauri::App<MockRuntime> {
     let mut context = mock_context(noop_assets());
     if let Some(config) = config {
         context
@@ -33,15 +37,15 @@ fn app(configured: bool, config: Option<serde_json::Value>) -> tauri::App<MockRu
     let app = mock_builder().build(context).unwrap();
     assert_eq!(is_configured(app.handle()), configured);
     assert!(!is_enabled(app.handle()));
-    register(app.handle()).unwrap();
+    register_at(app.handle(), executable).unwrap();
     assert_eq!(is_enabled(app.handle()), configured);
     app
 }
 
 #[test]
 fn requires_the_stable_feed_valid_public_key_and_signed_versions() {
-    app(false, None);
-    app(true, Some(plugin_config(STABLE_FEED)));
+    app(false, None, None);
+    app(true, Some(plugin_config(STABLE_FEED)), None);
     for changed in [
         json!({"endpoints": ["https://example.org/latest.json"]}),
         json!({"endpoints": [STABLE_FEED, "https://example.org/latest.json"]}),
@@ -57,13 +61,13 @@ fn requires_the_stable_feed_valid_public_key_and_signed_versions() {
             .as_object_mut()
             .unwrap()
             .extend(changed.as_object().unwrap().clone());
-        app(false, Some(config));
+        app(false, Some(config), None);
     }
 }
 
 #[tokio::test]
 async fn disabled_builds_report_updates_unavailable() {
-    let app = app(false, None);
+    let app = app(false, None, None);
     assert!(matches!(
         check(app.handle()).await,
         Err(UpdateError::Unavailable)
@@ -116,15 +120,24 @@ impl Drop for Feed {
 
 #[cfg(debug_assertions)]
 impl Feed {
-    // Each entry provides the status and announced version for one check request.
     async fn start(checks: &[(u16, &str)], archive: &'static [u8]) -> Self {
+        let root = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(root.path().join("Fixture.app/Contents/MacOS")).unwrap();
+        Self::serve(root, checks, archive).await
+    }
+
+    // Each entry provides the status and announced version for one check request.
+    async fn serve(
+        root: tempfile::TempDir,
+        checks: &[(u16, &str)],
+        archive: &'static [u8],
+    ) -> Self {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let base = format!("http://{}", listener.local_addr().unwrap());
         let mut config = plugin_config(&format!("{base}/latest.json"));
         config["dangerousInsecureTransportProtocol"] = json!(true);
-        let app = app(true, Some(config));
-        let root = tempfile::tempdir().unwrap();
-        std::fs::create_dir_all(root.path().join("Fixture.app/Contents/MacOS")).unwrap();
+        let executable = root.path().join("Fixture.app/Contents/MacOS/Fixture");
+        let app = app(true, Some(config), Some(&executable));
         let manifest = |version: &str| {
             json!({
                 "version": version,
@@ -173,11 +186,7 @@ impl Feed {
     }
 
     async fn check(&self) -> Result<Option<AvailableUpdate>, UpdateError> {
-        check_at(
-            self.app.handle(),
-            Some(&self.root.path().join("Fixture.app/Contents/MacOS/Fixture")),
-        )
-        .await
+        check(self.app.handle()).await
     }
 }
 
@@ -290,13 +299,16 @@ async fn holds_the_install_lease_until_restart_can_be_requested() {
     );
     assert!(matches!(feed.check().await, Err(UpdateError::Busy)));
     drop(installed);
-    assert!(feed.check().await.unwrap().is_none());
+    assert!(matches!(
+        feed.check().await,
+        Err(UpdateError::BundleChanged)
+    ));
 }
 
 #[tokio::test]
 #[cfg(debug_assertions)]
 async fn refuses_to_replace_a_different_bundle_at_the_same_path() {
-    let feed = Feed::start(&[(200, "2.0.0")], ARCHIVE).await;
+    let feed = Feed::start(&[(200, "2.0.0"), (200, "2.0.0")], ARCHIVE).await;
     let available = feed.check().await.unwrap().unwrap();
     let verified = available.download(|_, _| {}).await.unwrap();
 
@@ -313,18 +325,22 @@ async fn refuses_to_replace_a_different_bundle_at_the_same_path() {
         std::fs::read_to_string(bundle.join("external-update.txt")).unwrap(),
         "new bundle"
     );
-    assert!(feed.check().await.unwrap().is_none());
+    assert!(
+        matches!(feed.check().await, Err(UpdateError::BundleChanged)),
+        "a retry adopted the replacement bundle"
+    );
 }
 
 #[tokio::test]
 #[cfg(debug_assertions)]
 async fn updates_the_canonical_bundle_behind_a_symlink() {
-    let feed = Feed::start(&[(200, "2.0.0")], ARCHIVE).await;
-    let alias = feed.root.path().join("Fixture.app");
-    let bundle = feed.root.path().join("Real.app");
-    std::fs::rename(&alias, &bundle).unwrap();
+    let root = tempfile::tempdir().unwrap();
+    let alias = root.path().join("Fixture.app");
+    let bundle = root.path().join("Real.app");
+    std::fs::create_dir_all(bundle.join("Contents/MacOS")).unwrap();
     std::os::unix::fs::symlink(&bundle, &alias).unwrap();
 
+    let feed = Feed::serve(root, &[(200, "2.0.0")], ARCHIVE).await;
     let available = feed.check().await.unwrap().unwrap();
     let verified = available.download(|_, _| {}).await.unwrap();
     let _installed = tokio::task::spawn_blocking(move || verified.install())

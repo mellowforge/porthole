@@ -42,6 +42,11 @@ pub(crate) enum UpdateError {
 }
 
 pub(crate) fn register<R: Runtime>(app: &AppHandle<R>) -> tauri::Result<()> {
+    let executable = tauri::utils::platform::current_exe().ok();
+    register_at(app, executable.as_deref())
+}
+
+fn register_at<R: Runtime>(app: &AppHandle<R>, executable: Option<&Path>) -> tauri::Result<()> {
     let Some(loopback) = configured_loopback(app) else {
         return Ok(());
     };
@@ -56,6 +61,7 @@ pub(crate) fn register<R: Runtime>(app: &AppHandle<R>) -> tauri::Result<()> {
     app.manage(UpdateService {
         busy: Arc::default(),
         loopback,
+        bundle: executable.and_then(BundleTarget::capture),
     });
     Ok(())
 }
@@ -113,18 +119,10 @@ pub(crate) fn is_enabled<R: Runtime>(app: &AppHandle<R>) -> bool {
 pub(crate) async fn check<R: Runtime>(
     app: &AppHandle<R>,
 ) -> Result<Option<AvailableUpdate>, UpdateError> {
-    let executable = tauri::utils::platform::current_exe().ok();
-    check_at(app, executable.as_deref()).await
-}
-
-async fn check_at<R: Runtime>(
-    app: &AppHandle<R>,
-    executable: Option<&Path>,
-) -> Result<Option<AvailableUpdate>, UpdateError> {
     let service = app
         .try_state::<UpdateService>()
         .ok_or(UpdateError::Unavailable)?;
-    service.check(app.updater_builder(), executable).await
+    service.check(app.updater_builder()).await
 }
 
 fn bundled_executable(executable: &Path) -> bool {
@@ -136,29 +134,33 @@ fn bundled_executable(executable: &Path) -> bool {
         .is_some_and(|extension| extension.eq_ignore_ascii_case("app"))
 }
 
+#[derive(Clone)]
 struct BundleTarget {
     path: PathBuf,
+    executable: PathBuf,
     identity: (u64, u64),
 }
 
 impl BundleTarget {
-    fn capture(executable: Option<&Path>) -> Result<(Self, PathBuf), UpdateError> {
+    fn capture(executable: &Path) -> Option<Self> {
         // The updater falls back to replacing the parent directory of an unbundled executable.
-        let executable = executable
-            .filter(|path| bundled_executable(path))
-            .ok_or(UpdateError::Unbundled)?;
-        let path = tauri_plugin_updater::extract_path_from_executable(executable)
-            .map_err(UpdateError::Check)?
-            .canonicalize()
-            .map_err(|_| UpdateError::BundleChanged)?;
-        let executable = path
-            .join("Contents/MacOS")
-            .join(executable.file_name().ok_or(UpdateError::Unbundled)?);
-        if !bundled_executable(&executable) {
-            return Err(UpdateError::Unbundled);
+        if !bundled_executable(executable) {
+            return None;
         }
-        let identity = bundle_identity(&path).ok_or(UpdateError::BundleChanged)?;
-        Ok((Self { path, identity }, executable))
+        let path = tauri_plugin_updater::extract_path_from_executable(executable)
+            .ok()?
+            .canonicalize()
+            .ok()?;
+        let executable = path.join("Contents/MacOS").join(executable.file_name()?);
+        if !bundled_executable(&executable) {
+            return None;
+        }
+        let identity = bundle_identity(&path)?;
+        Some(Self {
+            path,
+            executable,
+            identity,
+        })
     }
 
     fn ensure_current(&self) -> Result<(), UpdateError> {
@@ -179,22 +181,20 @@ fn bundle_identity(path: &Path) -> Option<(u64, u64)> {
 struct UpdateService {
     busy: Arc<AtomicBool>,
     loopback: bool,
+    bundle: Option<BundleTarget>,
 }
 
 impl UpdateService {
-    async fn check(
-        &self,
-        updater: UpdaterBuilder,
-        executable: Option<&Path>,
-    ) -> Result<Option<AvailableUpdate>, UpdateError> {
+    async fn check(&self, updater: UpdaterBuilder) -> Result<Option<AvailableUpdate>, UpdateError> {
         self.busy
             .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
             .map_err(|_| UpdateError::Busy)?;
         let flight = UpdateFlight(Arc::clone(&self.busy));
-        let (bundle, executable) = BundleTarget::capture(executable)?;
+        let bundle = self.bundle.as_ref().ok_or(UpdateError::Unbundled)?;
+        bundle.ensure_current()?;
         let loopback = self.loopback;
         let updater = updater
-            .executable_path(executable)
+            .executable_path(&bundle.executable)
             .timeout(CHECK_TIMEOUT)
             .configure_client(move |client| {
                 if loopback {
@@ -214,7 +214,7 @@ impl UpdateService {
         }
         Ok(Some(AvailableUpdate {
             update,
-            bundle,
+            bundle: bundle.clone(),
             flight,
         }))
     }
