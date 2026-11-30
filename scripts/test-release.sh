@@ -46,6 +46,10 @@ version="$(node -p 'require("./src-tauri/tauri.conf.json").version')"
 printf 'x86_64 arm64\n' > "$app/Contents/MacOS/porthole"
 chmod +x "$app/Contents/MacOS/porthole"
 ln -s ../MacOS/porthole "$app/Contents/Resources/executable"
+if [[ "${RELEASE_TEST_FAILURE:-}" == hardlink ]]; then
+  printf 'resource with two names\n' > "$app/Contents/Resources/original"
+  ln "$app/Contents/Resources/original" "$app/Contents/Resources/alias"
+fi
 SH
 cat > "$FAKES/security" <<'SH'
 #!/usr/bin/env bash
@@ -139,6 +143,19 @@ cat > "$FAKES/spctl" <<'SH'
 set -euo pipefail
 [[ -s "${@: -1}" ]]
 SH
+# Corrupt the unsigned comment and leave the base64 wrapping and key/signature bytes intact.
+cat > "$FAKES/corrupt-updater-utf8" <<'JS'
+#!/usr/bin/env node
+const { readFileSync, writeFileSync } = require("node:fs");
+const path = process.argv[2];
+const bytes = Buffer.from(readFileSync(path, "utf8").trim(), "base64");
+const commentEnd = bytes.indexOf(10);
+if (commentEnd < 0) throw new Error("fixture input is missing the comment");
+const malformed = Buffer.concat([
+  bytes.subarray(0, commentEnd), Buffer.from([0xff]), bytes.subarray(commentEnd),
+]);
+writeFileSync(path, malformed.toString("base64"));
+JS
 cat > "$REPO/node_modules/.bin/tauri" <<'SH'
 #!/usr/bin/env bash
 set -euo pipefail
@@ -154,6 +171,8 @@ fi
 "$TAURI_FIXTURE_CLI" "$@" || exit 1
 if [[ "${RELEASE_TEST_FAILURE:-}" == tamper ]]; then
   printf 'tampered after signing' >> "$5"
+elif [[ "${RELEASE_TEST_FAILURE:-}" == signature-utf8 ]]; then
+  corrupt-updater-utf8 "$5.sig"
 fi
 SH
 chmod +x "$FAKES"/* "$REPO/node_modules/.bin/tauri"
@@ -231,13 +250,24 @@ done
 expect_clean_work
 
 touch "$OUT/previous-release"
-for failure in staple codesign x86_64 arm64 signer version tamper move; do
+for failure in staple codesign x86_64 arm64 signer version tamper hardlink signature-utf8 move; do
   if RELEASE_TEST_FAILURE="$failure" run_release; then
     fail "$failure failure was accepted"
   fi
   if [[ "$failure" == tamper ]]; then
     grep -q 'Updater archive signature verification failed' "$FIXTURE/release.log" ||
       fail "tampering failed for the wrong reason"
+  fi
+  if [[ "$failure" == hardlink ]]; then
+    grep -q 'updater archives cannot contain hard links' "$FIXTURE/release.log" ||
+      fail "hardlinked app failed for the wrong reason"
+    if [[ -e "$RELEASE_TEST_CAPTURE/events" ]] && grep -qx keychain "$RELEASE_TEST_CAPTURE/events"; then
+      fail "hardlinked app reached updater signing"
+    fi
+  fi
+  if [[ "$failure" == signature-utf8 ]]; then
+    grep -q 'Invalid UTF-8 in updater signing material' "$FIXTURE/release.log" ||
+      fail "signature with invalid UTF-8 failed for the wrong reason"
   fi
   [[ -f "$OUT/previous-release" ]] || fail "$failure failure replaced the previous release"
   (cd "$OUT" && shasum -a 256 -c SHA256SUMS.txt) >/dev/null
@@ -258,6 +288,17 @@ mv "$FIXTURE/keys/matching.pub" "$PORTHOLE_UPDATER_PRIVATE_KEY_PATH.pub"
 [[ -f "$OUT/previous-release" ]] || fail "mismatched key replaced the previous release"
 expect_clean_work
 
+cp "$PORTHOLE_UPDATER_PRIVATE_KEY_PATH.pub" "$FIXTURE/keys/matching.pub"
+corrupt-updater-utf8 "$PORTHOLE_UPDATER_PRIVATE_KEY_PATH.pub"
+if run_release; then
+  fail "updater key with invalid UTF-8 was accepted"
+fi
+grep -q 'Invalid UTF-8 in updater signing material' "$FIXTURE/release.log" ||
+  fail "updater key with invalid UTF-8 failed for the wrong reason"
+mv "$FIXTURE/keys/matching.pub" "$PORTHOLE_UPDATER_PRIVATE_KEY_PATH.pub"
+[[ -f "$OUT/previous-release" ]] || fail "invalid UTF-8 in the updater key replaced the previous release"
+expect_clean_work
+
 if RELEASE_TEST_APP_VERSION=1.0.0 run_release; then
   fail "build version differing from the release was accepted"
 fi
@@ -269,8 +310,11 @@ PORTHOLE_UPDATER_PRIVATE_KEY_PATH= run_release --skip-notarize || fail "local bu
 [[ ! -e "$RELEASE_TEST_CAPTURE/overlay.json" && ! -e "$RELEASE_TEST_CAPTURE/events" ]] ||
   fail "skip-notarize used updater configuration or release signing"
 [[ ! -e "$RELEASE_TEST_CAPTURE/build-credential" ]] || fail "local build received a signer credential"
-[[ -f "$OUT/${FILE}_UNNOTARIZED.dmg" && -d "$OUT/Porthole.app" ]] || fail "local output is incomplete"
-[[ "$(find "$OUT" -mindepth 1 -maxdepth 1 | wc -l | tr -d ' ')" == 2 ]] ||
+[[ -f "$OUT/previous-release" ]] || fail "local build replaced the previous stable release"
+(cd "$OUT" && shasum -a 256 -c SHA256SUMS.txt) >/dev/null
+LOCAL_OUT="$REPO/release/$VERSION-local"
+[[ -f "$LOCAL_OUT/${FILE}_UNNOTARIZED.dmg" && -d "$LOCAL_OUT/Porthole.app" ]] || fail "local output is incomplete"
+[[ "$(find "$LOCAL_OUT" -mindepth 1 -maxdepth 1 | wc -l | tr -d ' ')" == 2 ]] ||
   fail "local build staged a public release asset"
 expect_clean_work
 echo "release fixture passed"

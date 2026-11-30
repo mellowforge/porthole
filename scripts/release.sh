@@ -6,8 +6,8 @@
 #
 #   scripts/release.sh [--skip-notarize]
 #
-# --skip-notarize is for trying out a build: the DMG is named *_UNNOTARIZED.dmg,
-# no checksum file is written, and the result must not be shipped.
+# --skip-notarize stages a local build under release/<version>-local/ with an
+# *_UNNOTARIZED.dmg for trying out the build.
 #
 # Needs the Developer ID certificate in Keychain. Stable releases also need the
 # notarytool profile, updater passphrase in Keychain, and an absolute
@@ -90,6 +90,9 @@ for (const [path, value] of [
 JS
 
 OUT="release/$VERSION"
+if [[ "$NOTARIZE" == 0 ]]; then
+  OUT="$OUT-local"
+fi
 BUILT_APP="src-tauri/target/$TARGET/release/bundle/macos/$PRODUCT.app"
 
 # Captured first: with pipefail, `grep -q` closing the pipe early would make
@@ -228,8 +231,11 @@ sign_updater_archive() (
 )
 
 build_updater_archive() {
-  local extracted_app="$WORK/extracted/$APP_NAME"
+  local extracted_app="$WORK/extracted/$APP_NAME" hardlink
   echo "==> Packaging and verifying $(basename "$ARCHIVE")"
+  # Tauri strips the root from each entry path but leaves hard link sources unchanged.
+  hardlink="$(find "$APP" ! -type d -links +1 -print -quit)"
+  [[ -z "$hardlink" ]] || die "updater archives cannot contain hard links: $hardlink"
   # Tauri's installer strips the first path component and does not unpack
   # AppleDouble sidecars or extended attributes as macOS metadata.
   COPYFILE_DISABLE=1 tar -czf "$ARCHIVE" --no-mac-metadata --no-xattrs --no-acls --no-fflags \

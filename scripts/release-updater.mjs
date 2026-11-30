@@ -4,6 +4,7 @@ import { basename } from "node:path";
 
 const releaseBase = "https://github.com/mellowforge/porthole/releases";
 const commentPrefix = "trusted comment: ";
+const utf8 = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true });
 
 function decodeBase64(text) {
   const bytes = Buffer.from(text, "base64");
@@ -13,8 +14,17 @@ function decodeBase64(text) {
   return bytes;
 }
 
+function decodeTauriText(text) {
+  const bytes = decodeBase64(text);
+  try {
+    return utf8.decode(bytes);
+  } catch {
+    throw new Error("Invalid UTF-8 in updater signing material.");
+  }
+}
+
 function readPublicKey(encodedKey) {
-  const [, keyData] = decodeBase64(encodedKey).toString().split(/\r?\n/);
+  const [, keyData] = decodeTauriText(encodedKey).split(/\r?\n/);
   const key = decodeBase64(keyData ?? "");
   if (key.length !== 42 || !["Ed", "ED"].includes(key.subarray(0, 2).toString())) {
     throw new Error("Invalid Tauri updater public key.");
@@ -26,7 +36,7 @@ function readPublicKey(encodedKey) {
 // signature and its trusted comment against the key actually embedded in the build.
 async function verifyArchive(archive, signatureText, key, version) {
   const [, signatureData, comment, globalData] =
-    decodeBase64(signatureText).toString().split(/\r?\n/);
+    decodeTauriText(signatureText).split(/\r?\n/);
   const signature = decodeBase64(signatureData ?? "");
   const globalSignature = decodeBase64(globalData ?? "");
   if (
