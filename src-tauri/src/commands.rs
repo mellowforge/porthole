@@ -393,25 +393,27 @@ pub async fn fetch_page(
     window: tauri::Window,
     sessions: State<'_, Sessions>,
     req: PageRequest,
+    load_id: Option<String>,
 ) -> AppResult<TablePage> {
     #[cfg(target_os = "macos")]
     let _activity = crate::restart::activity(&window)?;
     let (_, driver) = sessions.get(window.label()).await?;
-    driver.fetch_page(&req).await
+    driver.fetch_page_scoped(&req, load_id.as_deref()).await
 }
 
-/// Stop for a slow table page: stops the page loads running on `table` and returns how many
-/// it stopped (0 when none was loading, or where the driver can't).
+/// Marks registered loads that match the table and optional ID, then attempts server cancellation.
+/// Returns the number of matching registrations.
 #[tauri::command]
 pub async fn cancel_page(
     window: tauri::Window,
     sessions: State<'_, Sessions>,
     table: TableRef,
+    load_id: Option<String>,
 ) -> AppResult<u32> {
     #[cfg(target_os = "macos")]
     let _activity = crate::restart::activity(&window)?;
     let (_, driver) = sessions.get(window.label()).await?;
-    driver.cancel_pages(&table).await
+    driver.cancel_pages_scoped(&table, load_id.as_deref()).await
 }
 
 /// Plans the changes against the catalog structure of `set.table` and returns

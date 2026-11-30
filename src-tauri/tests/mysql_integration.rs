@@ -759,3 +759,89 @@ async fn page_order_without_a_primary_key() {
     })
     .await;
 }
+
+#[tokio::test]
+async fn table_page_exposes_foreign_keys() {
+    for_each_mysql(|p, pw| async move {
+        let d = mysql_driver(&p, &pw).await;
+        let orders = d.fetch_page(&page_req("orders", None, None)).await.unwrap();
+        let page = serde_json::to_value(orders).unwrap();
+        let fk = &page["foreignKeys"][0];
+        assert_eq!(fk["columns"], serde_json::json!(["user_id"]));
+        assert_eq!(fk["refTable"], serde_json::json!({"schema":"fx","name":"users"}));
+        assert_eq!(fk["refColumns"], serde_json::json!(["id"]));
+        let users = d.fetch_page(&page_req("users", Some("id = 2"), None)).await.unwrap();
+        assert_eq!(users.matches, Some(RowCount::Exact(1)));
+        assert_eq!(users.rows[0][0].as_deref(), Some("2"));
+        let typed = d.fetch_page(&page_req("typed", Some("u = 18446744073709551615"), None)).await.unwrap();
+        assert_eq!(typed.matches, Some(RowCount::Exact(1)));
+        assert_eq!(typed.rows[0][0].as_deref(), Some("1"));
+        d.close().await;
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn foreign_keys_skip_lossy_session_character_sets() {
+    for_each_mysql(|mut p, pw| async move {
+        let url = common::mysql::mysql_profile_url(&p, &pw);
+        common::mysql::mysql_exec_script(&url,
+            "CREATE TABLE fx.parent_text (k VARCHAR(20) PRIMARY KEY);
+             INSERT INTO fx.parent_text VALUES ('?'), ('é');
+             CREATE TABLE fx.child_text (k VARCHAR(20),
+                                         FOREIGN KEY (k) REFERENCES fx.parent_text(k));
+             INSERT INTO fx.child_text VALUES ('é');").await;
+        p.startup_sql = Some("SET character_set_results = ascii".into());
+        let d = mysql_driver(&p, &pw).await;
+        let page = d.fetch_page(&page_req("child_text", None, None)).await.unwrap();
+        assert_eq!(page.rows[0][0].as_deref(), Some("?"));
+        assert!(page.foreign_keys.is_empty(), "the displayed ? belongs to another parent");
+        d.close().await;
+    }).await;
+}
+
+#[tokio::test]
+async fn foreign_keys_mariadb_native_uuid_filters_on_the_fetched_text() {
+    for_each_mysql(|p, pw| async move {
+        let d = mysql_driver(&p, &pw).await;
+        if d.server_version().await.unwrap().starts_with("MariaDB") {
+            let url = common::mysql::mysql_profile_url(&p, &pw);
+            common::mysql::mysql_exec_script(&url,
+                "CREATE TABLE fx.uuid_keys (id UUID PRIMARY KEY);
+                 INSERT INTO fx.uuid_keys VALUES ('463dec8d-05fd-4bf4-b3c6-d77f304216a2');").await;
+            let page = d.fetch_page(&page_req("uuid_keys", None, None)).await.unwrap();
+            assert_eq!(page.columns[0].data_type, "uuid");
+            assert_eq!(page.cell_types.unwrap(), ["t"]);
+            assert_eq!(page.rows[0][0].as_deref(), Some("463dec8d-05fd-4bf4-b3c6-d77f304216a2"));
+            let filtered = d.fetch_page(&page_req("uuid_keys", Some("id = '463dec8d-05fd-4bf4-b3c6-d77f304216a2'"), None)).await.unwrap();
+            assert_eq!(filtered.matches, Some(RowCount::Exact(1)));
+            assert_eq!(filtered.rows, page.rows);
+        }
+        d.close().await;
+    }).await;
+}
+
+#[tokio::test]
+async fn mixed_char_varchar_keys_can_lose_padding_when_followed() {
+    for_each_mysql(|p, pw| async move {
+        let d = mysql_driver(&p, &pw).await;
+        let collation = if d.server_version().await.unwrap().starts_with("MariaDB") { "utf8mb4_nopad_bin" } else { "utf8mb4_0900_bin" };
+        let ddl = format!("
+            CREATE TABLE fx.variable_parent (id VARCHAR(3) PRIMARY KEY) COLLATE {collation};
+            CREATE TABLE fx.fixed_child (fk CHAR(3), FOREIGN KEY (fk) REFERENCES fx.variable_parent(id)) COLLATE {collation};
+            INSERT INTO fx.variable_parent VALUES ('a  '); INSERT INTO fx.fixed_child VALUES ('a  ');
+            CREATE TABLE fx.fixed_parent (id CHAR(3) PRIMARY KEY) COLLATE {collation};
+            CREATE TABLE fx.variable_child (fk VARCHAR(3), FOREIGN KEY (fk) REFERENCES fx.fixed_parent(id)) COLLATE {collation};
+            INSERT INTO fx.fixed_parent VALUES ('b  '); INSERT INTO fx.variable_child VALUES ('b  ');");
+        mysql_exec_script(&common::mysql::mysql_profile_url(&p, &pw), &ddl).await;
+        for (child, parent, fetched) in [("fixed_child", "variable_parent", "a"), ("variable_child", "fixed_parent", "b  ")] {
+            let page = d.fetch_page(&page_req(child, None, None)).await.unwrap();
+            assert_eq!(page.rows[0][0].as_deref(), Some(fetched));
+            assert_eq!(page.foreign_keys[0].ref_table.name, parent);
+            let filter = format!("id = '{fetched}'");
+            let target = d.fetch_page(&page_req(parent, Some(&filter), None)).await.unwrap();
+            assert_eq!(target.matches, Some(RowCount::Exact(0)));
+        }
+        d.close().await;
+    }).await;
+}

@@ -146,6 +146,8 @@ export type RowCount =
 export type CellTypeCode = "n" | "i" | "r" | "t" | "b" | "l" | "m" | "y" | "o" | "d" | "j" | "x";
 
 export interface TablePage {
+  /** Declared navigation candidates. Check the mapping, column types and fetched cell before following. */
+  foreignKeys?: ForeignKeyInfo[];
   columns: ColumnInfo[];
   primaryKey: string[];
   editing: Editing;

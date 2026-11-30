@@ -24,6 +24,15 @@ beforeEach(() => {
 afterEach(() => vi.useRealTimers());
 
 describe("persist", () => {
+  it("restores independently filtered reference tabs, their labels and the active instance", () => {
+    const ref: TableTab = {
+      ...table, id: "ref:1", referenceLabel: "public.users · id = 42",
+      view: { ...table.view, filter: "id = 42" }, pending: setCell(emptyPending, ["42"], "status", "paid", "open"),
+    };
+    const json = JSON.stringify(serializeTabs([table, ref], ref.id));
+    expect(restoreTabs(json, null)).toMatchObject({ tabs: [table, ref], activeTabId: ref.id });
+  });
+
   it("pending changes and the uncertain-save mark round-trip; a clean tab is written as before", () => {
     const types: RowTypes = { key: { id: "i" }, cells: { id: "i", name: "t" } };
     let p = setCell(emptyPending, ["1"], "name", "x", "a");

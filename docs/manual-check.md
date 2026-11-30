@@ -1,6 +1,6 @@
 # Manual check
 
-A walk through the app by hand, against the test databases. It covers what the automated tests can't: the real window, menus, dialogs and the Keychain. Steps are numbered once from 1 to 137, and later steps refer back to earlier ones by number. Run the commands from the repository root.
+A walk through the app by hand, against the test databases. It covers what the automated tests can't: the real window, menus, dialogs and the Keychain. Steps are numbered once from 1 to 144, and later steps refer back to earlier ones by number. Run the commands from the repository root.
 
 ## Setup
 
@@ -210,6 +210,33 @@ sqlite3 ~/porthole-fx.sqlite < src-tauri/tests/fixtures/manual/manual_sqlite.sql
 135. In System Settings → Appearance, choose Dark, then launch Porthole. Check the Connections screen, connection form, and menus. Switch to Light while the window is open, then relaunch and check the light appearance. Repeat the appearance checks in `npm run dev` with `/?mock`.
 136. With a query and a table open, edit a row and mark another for deletion without saving. Switch the system appearance both ways. Check the editor's syntax, selection, completion, and results. Check the table's selected cells, pending and deleted rows, and cell editor. Verify the query and pending edits survive the switch.
 137. Open a second window with ⇧⌘N and switch appearance with both windows open. Check that both update and that a newly opened window matches the system. Check the leave dialog and a Production write confirmation in Dark appearance. Cancel the write.
+
+## Follow foreign keys
+
+Run `npm run dev` and open `http://localhost:1420/?mock`. Connect to **Local Postgres**. The browser mock provides disposable `public.orders` and `public.customers` tables.
+
+138. Open `customers` from the sidebar. Confirm it shows Ada (`42`) and Lin (`7`). Leave a pending edit in Lin’s `status` cell. Open `orders` and leave a pending edit in order `101`’s `status` cell.
+139. Right-click order `101`’s `customer_id` (`42`) and choose **Open referenced row**. Confirm that `public.customers · id = 42` opens in a new focused tab with `id = 42` applied on its first load and only Ada visible. Return to the original `customers` and `orders` tabs and confirm both pending edits are still there. The original `customers` still shows both rows.
+140. In the referenced tab, change the filter to `id = 7` and apply it. Confirm that only Lin appears and the tab label still reads `public.customers · id = 42`. In `orders`, select order `102`’s `customer_id` (`7`) and use the visible **Open referenced row** button. A separate `public.customers · id = 7` tab opens with Lin.
+141. Return to `orders` and use the arrow keys in the grid to select order `101`’s `customer_id`. Press Shift+F10 to open the cell menu and Escape to close it. The arrow keys should move the grid selection again. Select `42`, press Shift+F10, then Enter. Verify that a new tab showing Ada receives keyboard focus.
+142. Discard the mock edits, edit **Local Postgres**, turn on **Read-only**, and reconnect. Repeat the right-click and Shift+F10 → Enter paths in `orders`. Both should open filtered Data tabs, and editing should be unavailable. Check that order `103`’s NULL `customer_id` has no follow action.
+
+For a native check, create a disposable SQLite file and connect to it in `npm run tauri dev`.
+
+```sh
+fk_db="$(mktemp /tmp/porthole-fk.XXXXXX)"
+sqlite3 "$fk_db" <<'SQL'
+PRAGMA foreign_keys = ON;
+CREATE TABLE "Customer Records" ("Customer Name" TEXT PRIMARY KEY);
+CREATE TABLE "Order Records" (id INTEGER PRIMARY KEY, buyer TEXT REFERENCES "Customer Records" ("Customer Name"));
+INSERT INTO "Customer Records" VALUES ('O''Brien'), ('Ada');
+INSERT INTO "Order Records" VALUES (101, 'O''Brien');
+SQL
+printf '%s\n' "$fk_db"
+```
+
+143. In **Order Records**, open the referenced row from `buyer`. Confirm the new **Customer Records** Data tab opens with the filter `` `Customer Name` = 'O''Brien' `` and shows exactly `O'Brien`.
+144. Turn on **Read-only** for the disposable SQLite connection and reconnect. Follow the same key with Shift+F10 and Enter. Confirm the filtered tab receives focus and the referenced table stays read-only. Disconnect and remove the disposable profile and database file when finished.
 
 ## Notes
 

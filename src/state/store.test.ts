@@ -55,6 +55,28 @@ describe("store", () => {
     expect(useApp.getState().activeTabId).toBe("public.users");
   });
 
+  it("opens an independent qualified reference, including self-reference, without touching sibling edits", () => {
+    const s = useApp.getState();
+    const target = { schema: "archive", name: "orders" };
+    s.openTable(target);
+    s.updateTableView("archive.orders", { filter: "status = 'active'" });
+    s.editCell("archive.orders", ["42"], "status", "paid", "open");
+    const original = useApp.getState().tabs[0];
+    s.openReference(target, "id = 42");
+    const first = useApp.getState().activeTabId;
+    s.openReference(target, "id = 7");
+    const second = useApp.getState().activeTabId;
+    expect(new Set([original.id, first, second]).size).toBe(3);
+    expect(useApp.getState().tabs[0]).toBe(original);
+    expect(useApp.getState().tabs.slice(1)).toMatchObject([
+      { table: target, referenceLabel: "archive.orders · id = 42", view: { filter: "id = 42", mode: "data" }, pending: emptyPending },
+      { table: target, referenceLabel: "archive.orders · id = 7", view: { filter: "id = 7" } },
+    ]);
+    s.openTable(target);
+    expect(useApp.getState().activeTabId).toBe(original.id);
+    expect(useApp.getState().tabs).toHaveLength(3);
+  });
+
   it("closeTab activates right neighbour", () => {
     const s = useApp.getState();
     s.openTable(t("a"));

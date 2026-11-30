@@ -16,6 +16,7 @@ export type PersistedTab =
       kind: "table";
       id: string;
       table: TableRef;
+      referenceLabel?: string;
       view: TableViewState;
       /** Only when the tab has unsaved changes. */
       pending?: PendingChanges;
@@ -57,8 +58,9 @@ export function serializeTabs(tabs: Tab[], activeTabId: string | null): Persiste
             kind: "table",
             id: t.id,
             table: t.table,
+            ...(t.referenceLabel && { referenceLabel: t.referenceLabel }),
             view: t.view,
-            // Clean tabs are written exactly as before (no new keys). A save cut off by a crash may
+            // Pending state is written only for dirty tabs. A save cut off by a crash may
             // have committed: its changes come back marked so saving again asks first.
             ...(counts(t.pending).total > 0
               ? { pending: t.pending, ...(t.uncertainSave || t.saving ? { uncertainSave: true as const } : {}) }
@@ -127,6 +129,7 @@ export function restoreTabs(
         kind: "table",
         id: p.id,
         table: p.table,
+        ...(typeof p.referenceLabel === "string" && { referenceLabel: p.referenceLabel }),
         view: { mode: p.view?.mode === "structure" ? "structure" : "data", filter: p.view?.filter ?? null, sort: p.view?.sort ?? null },
         pending: kept ?? emptyPending,
         ...(kept && p.uncertainSave === true ? { uncertainSave: true } : {}),

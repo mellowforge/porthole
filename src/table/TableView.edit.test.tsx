@@ -128,18 +128,18 @@ describe("TableView editing", () => {
     expect(grid.editable!.cellValue(0, 2)).toEqual({ value: "Ann", edited: false });
 
     // Context menu on the edited cell: Revert cell is offered.
-    act(() => grid.editable!.onContextMenu(0, 1, { x: 10, y: 10 }));
+    act(() => { grid.onCellMenu!(0, 1, { x: 10, y: 10 }, () => {}); });
     await userEvent.click(screen.getByRole("menuitem", { name: "Revert cell" }));
     expect(pendingNow().edits[key1]).toBeUndefined();
 
     // Set NULL is disabled on a NOT NULL column.
-    act(() => grid.editable!.onContextMenu(0, 2, { x: 10, y: 10 }));
+    act(() => { grid.onCellMenu!(0, 2, { x: 10, y: 10 }, () => {}); });
     expect((screen.getByRole("menuitem", { name: "Set NULL" }) as HTMLButtonElement).disabled).toBe(true);
     await userEvent.click(screen.getByRole("menuitem", { name: "Delete row" }));
     expect(pendingNow().deletes[key1]).toEqual(["1"]);
     expect(grid.editable!.rowState(0)).toBe("deleted");
 
-    act(() => grid.editable!.onContextMenu(1, 1, { x: 10, y: 10 }));
+    act(() => { grid.onCellMenu!(1, 1, { x: 10, y: 10 }, () => {}); });
     await userEvent.click(screen.getByRole("menuitem", { name: "Set NULL" }));
     // status was already NULL in row 2, so nothing is recorded.
     expect(pendingNow().edits[keyId(["2"])]).toBeUndefined();
@@ -207,7 +207,7 @@ describe("TableView editing", () => {
     expect(grid.editable!.readOnlyColumn(1)).toBe(true);
     act(() => grid.editable!.onEdit(0, 2, "typed during save"));
     act(() => grid.editable!.onDeleteRows([1]));
-    act(() => grid.editable!.onContextMenu(0, 1, { x: 1, y: 1 }));
+    act(() => { grid.onCellMenu!(0, 1, { x: 1, y: 1 }, () => {}); });
     expect(screen.queryByRole("menuitem")).toBeNull();
     expect(Object.keys(pendingNow().edits)).toHaveLength(1);
     expect(pendingNow().edits[keyId(["1"])].values).toEqual({ status: "b" });
@@ -228,7 +228,7 @@ describe("TableView editing", () => {
     render(<Live />);
     await screen.findByTestId("grid");
     act(() => grid.editable!.onEdit(0, 1, "b"));
-    act(() => grid.editable!.onContextMenu(1, 1, { x: 10, y: 10 }));
+    act(() => { grid.onCellMenu!(1, 1, { x: 10, y: 10 }, () => {}); });
     expect(screen.getByRole("menuitem", { name: "Delete row" })).toBeTruthy();
     let saving!: Promise<boolean>;
     act(() => {
@@ -247,12 +247,12 @@ describe("TableView editing", () => {
     render(<Live />);
     await screen.findByTestId("grid");
     act(() => grid.editable!.onEdit(0, 1, "b"));
-    act(() => grid.editable!.onContextMenu(0, 2, { x: 10, y: 10 }));
+    act(() => { grid.onCellMenu!(0, 2, { x: 10, y: 10 }, () => {}); });
     await userEvent.click(screen.getByRole("menuitem", { name: "Delete row" }));
     expect(grid.editable!.rowState(0)).toBe("deleted");
     expect(grid.editable!.cellValue(0, 1)).toEqual({ value: "b", edited: true });
     expect(screen.getByText("1 pending change")).toBeTruthy();
-    act(() => grid.editable!.onContextMenu(0, 2, { x: 10, y: 10 }));
+    act(() => { grid.onCellMenu!(0, 2, { x: 10, y: 10 }, () => {}); });
     await userEvent.click(screen.getByRole("menuitem", { name: "Restore row" }));
     expect(grid.editable!.rowState(0)).toBeNull();
     expect(grid.editable!.cellValue(0, 1)).toEqual({ value: "b", edited: true });

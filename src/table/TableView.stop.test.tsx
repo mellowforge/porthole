@@ -60,7 +60,9 @@ describe("TableView Stop", () => {
     render(<TableView tab={tab} />);
     await advance(1000);
     fireEvent.click(stopButton()!);
-    expect(cancelPage).toHaveBeenCalledWith(table);
+    const first = fetchPage.mock.calls[0][1];
+    expect(first).toEqual(expect.any(String));
+    expect(cancelPage).toHaveBeenCalledWith(table, first);
     expect(screen.getByText(STOPPED)).not.toBeNull();
     expect(stopButton()).toBeNull();
 
@@ -76,7 +78,62 @@ describe("TableView Stop", () => {
     expect(screen.getByTestId("grid")).not.toBeNull();
     expect(screen.queryByText(STOPPED)).toBeNull();
     expect(fetchPage).toHaveBeenCalledTimes(2);
-    expect(fetchPage).toHaveBeenLastCalledWith(req);
+    expect(fetchPage).toHaveBeenLastCalledWith(req, expect.any(String));
+    expect(fetchPage.mock.calls[1][1]).not.toBe(first);
+  });
+
+  it("gives two views of the same table different load IDs", async () => {
+    connectAs("postgres");
+    fetchPage.mockImplementation(() => new Promise(() => {}));
+    render(<><TableView tab={tab} /><TableView tab={{ ...tab, id: "reference" }} /></>);
+    await advance(1000);
+    const [source, reference] = fetchPage.mock.calls.map(([, id]) => id);
+    expect(reference).toEqual(expect.any(String));
+    expect(reference).not.toBe(source);
+    expect(cancelPage.mock.calls).toEqual([]);
+    fireEvent.click(screen.getAllByRole("button", { name: "Stop" })[1]);
+    expect(cancelPage.mock.calls).toEqual([[table, reference]]);
+    expect(screen.getAllByRole("button", { name: "Stop" })).toHaveLength(1);
+  });
+
+  it("closing a view cancels only its outstanding fetch", async () => {
+    connectAs("postgres");
+    fetchPage.mockImplementation(() => new Promise(() => {}));
+    const firstView = render(<TableView tab={tab} />);
+    render(<TableView tab={{ ...tab, id: "reference" }} />);
+    await advance(1000);
+    const [[, first]] = fetchPage.mock.calls;
+    expect(cancelPage.mock.calls).toEqual([]);
+    firstView.unmount();
+    await advance(0);
+    expect(cancelPage.mock.calls).toEqual([[table, first]]);
+    expect(screen.getAllByRole("button", { name: "Stop" })).toHaveLength(1);
+  });
+
+  it.each(["failed", 0, 1] as const)("cancels a replaced load and retries an unresolved Stop (%s)", async (answer) => {
+    connectAs("postgres");
+    const log = vi.spyOn(console, "error").mockImplementation(() => {});
+    let finishFirst: (page: TablePage) => void = () => {};
+    fetchPage.mockImplementationOnce(() => new Promise((resolve) => { finishFirst = resolve; }));
+    fetchPage.mockImplementation(() => new Promise(() => {}));
+    const { rerender } = render(<TableView tab={tab} />);
+    const first = fetchPage.mock.calls[0][1];
+    if (answer === "failed") cancelPage.mockRejectedValueOnce({ kind: "connection", message: "busy" });
+    else cancelPage.mockResolvedValueOnce(answer);
+    rerender(<TableView tab={{ ...tab, reloadNonce: 1 }} />);
+    await advance(1000);
+    const second = fetchPage.mock.calls[1][1];
+    expect(cancelPage.mock.calls).toEqual([[table, first]]);
+    fireEvent.click(stopButton()!);
+    await advance(0);
+    expect(cancelPage.mock.calls.slice(1)).toEqual([[table, first], [table, second]]);
+
+    await act(async () => finishFirst(page()));
+    cancelPage.mockClear();
+    fireEvent.click(screen.getByRole("button", { name: "Retry" }));
+    await advance(0);
+    expect(cancelPage.mock.calls).toEqual([[table, second]]);
+    log.mockRestore();
   });
 
   it("no Stop on other kinds", async () => {
@@ -141,6 +198,7 @@ describe("TableView Stop", () => {
     fetchPage.mockResolvedValue(page());
     fireEvent.click(screen.getByRole("button", { name: "Retry" }));
     await advance(0);
+    expect(cancelPage).toHaveBeenCalledTimes(1);
     await act(async () => reject({ kind: "connection", message: "down" }));
     await advance(0);
     expect(screen.getByTestId("grid")).not.toBeNull();

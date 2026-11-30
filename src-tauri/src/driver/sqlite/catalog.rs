@@ -1,8 +1,7 @@
 //! The schema browser's catalog reads, run on a worker's connection.
 //!
 //! Table and schema names are bound arguments of the table-valued pragma functions
-//! (`pragma_table_xinfo(?1, ?2)`, …), never SQL text. Only a schema's own `sqlite_master` needs its
-//! name in the text, as a quoted identifier.
+//! (`pragma_table_xinfo(?1, ?2)`, …). The schema-qualified catalog and direct PRAGMA quote their identifiers.
 
 use std::collections::BTreeMap;
 
@@ -98,7 +97,7 @@ fn table_columns(c: &Connection, table: &TableRef) -> ReadResult<Vec<XColumn>> {
                     info: ColumnInfo {
                         name: r.get(0)?,
                         data_type: declared.to_lowercase(),
-                        cast_type: affinity(&declared).to_string(),
+                        cast_type: affinity(&declared).into(),
                         full_type: declared,
                         nullable: r.get::<_, i64>(2)? == 0,
                         default: r.get(3)?,
@@ -111,7 +110,20 @@ fn table_columns(c: &Connection, table: &TableRef) -> ReadResult<Vec<XColumn>> {
             ))
         },
     )?;
-    Ok(all.into_iter().filter(|(hidden, _)| *hidden != 1).map(|(_, col)| col).collect())
+    let mut columns: Vec<_> = all.into_iter().filter(|(hidden, _)| *hidden != 1).map(|(_, col)| col).collect();
+    let mut any_columns = columns.iter_mut().filter(|col| col.info.data_type == "any").peekable();
+    if any_columns.peek().is_some() {
+        // A user table named pragma_table_list can shadow the table-valued function.
+        let pragma = format!(
+            "PRAGMA {}.table_list({})", SqliteDialect.quote_ident(&table.schema), SqliteDialect.quote_ident(&table.name),
+        );
+        if c.query_row(&pragma, [], |row| row.get::<_, bool>("strict"))? {
+            for col in any_columns {
+                col.info.cast_type = "blob".into(); // STRICT ANY preserves the storage class.
+            }
+        }
+    }
+    Ok(columns)
 }
 
 /// Primary-key column names in key order.
@@ -151,9 +163,17 @@ struct ForeignKeyRows {
 }
 
 fn foreign_keys(c: &Connection, table: &TableRef) -> ReadResult<Vec<ForeignKeyInfo>> {
+    let sql = format!(
+        r#"SELECT fk.id, coalesce(m.name, fk."table"), fk."from", coalesce(p.name, fk."to")
+           FROM pragma_foreign_key_list(?1, ?2) fk
+           LEFT JOIN {} m ON m.type = 'table' AND m.name = fk."table" COLLATE NOCASE
+           LEFT JOIN pragma_table_xinfo(m.name, ?2) p ON p.name = fk."to" COLLATE NOCASE
+           ORDER BY fk.id, fk.seq"#,
+        master(&table.schema),
+    );
     let list = rows(
         c,
-        "SELECT id, \"table\", \"from\", \"to\" FROM pragma_foreign_key_list(?1, ?2) ORDER BY id, seq",
+        &sql,
         params![table.name, table.schema],
         |r| Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?, r.get::<_, String>(2)?, r.get::<_, Option<String>>(3)?)),
     )?;

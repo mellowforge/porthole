@@ -69,10 +69,13 @@ export const schemaTree = (schema: string): Promise<SchemaTree> =>
 export const tableStructure = (table: TableRef): Promise<TableStructure> =>
   invoke("table_structure", { table });
 
-export const fetchPage = (req: PageRequest): Promise<TablePage> => invoke("fetch_page", { req });
+export const fetchPage = (req: PageRequest, loadId?: string): Promise<TablePage> =>
+  invoke("fetch_page", loadId === undefined ? { req } : { req, loadId });
 
-/** Stop for a slow table page: cancels the page queries running on `table`; resolves to how many the server cancelled. */
-export const cancelPage = (table: TableRef): Promise<number> => invoke("cancel_page", { table });
+/** Attempts to cancel registered page queries and returns the number of matching registrations.
+ * Omitting the ID matches all registrations for the table. */
+export const cancelPage = (table: TableRef, loadId?: string): Promise<number> =>
+  invoke("cancel_page", loadId === undefined ? { table } : { table, loadId });
 
 export const previewChanges = (set: ChangeSet): Promise<string[]> => invoke("preview_changes", { set });
 

@@ -47,6 +47,8 @@ export interface TableTab {
   kind: "table";
   id: string;
   table: TableRef;
+  /** Qualified target and original predicate of a followed foreign key. */
+  referenceLabel?: string;
   view: TableViewState;
   /** Unsaved row changes. Restored after a crash; leaving a tab with changes still asks. */
   pending: PendingChanges;
@@ -363,6 +365,7 @@ export interface AppState {
   deleteSavedQuery: (id: string) => Promise<void>;
   setSchema: (schema: string) => Promise<void>;
   openTable: (table: TableRef) => void;
+  openReference: (table: TableRef, filter: string) => void;
   /** The new tab's id; `""` (and no tab) where the connection's kind has no query tabs. */
   newQueryTab: (
     init?: Partial<Pick<QueryTab, "sql" | "title" | "savedQueryId" | "savedSql" | "params" | "schema" | "database">>,
@@ -773,6 +776,19 @@ export const useApp = create<AppState>((set, get) => ({
     const id = `${table.schema}.${table.name}`;
     set((s) => ({
       tabs: s.tabs.some((t) => t.id === id) ? s.tabs : [...s.tabs, { kind: "table", id, table, view: { mode: "data", filter: null, sort: null }, pending: pending.emptyPending }],
+      activeTabId: id,
+    }));
+  },
+
+  openReference: (table, filter) => {
+    if (get().updateAttempt !== null) return;
+    const id = `ref:${crypto.randomUUID()}`;
+    const base = `${table.schema}.${table.name} · ${filter}`;
+    const labels = new Set(get().tabs.map((t) => t.kind === "table" && t.referenceLabel));
+    let referenceLabel = base;
+    for (let n = 2; labels.has(referenceLabel); n++) referenceLabel = `${base} (${n})`;
+    set((s) => ({
+      tabs: [...s.tabs, { kind: "table", id, table, referenceLabel, view: { mode: "data", filter, sort: null }, pending: pending.emptyPending }],
       activeTabId: id,
     }));
   },

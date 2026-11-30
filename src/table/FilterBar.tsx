@@ -1,4 +1,4 @@
-import { useEffect, useLayoutEffect, useRef, useState } from "react";
+import { useEffect, useId, useLayoutEffect, useRef, useState } from "react";
 import type { KeyboardEvent } from "react";
 import type { AppError, ColumnInfo, RowCount } from "../api/types";
 import filterIcon from "../assets/icons/filter.svg";
@@ -23,7 +23,7 @@ const KEYWORDS = new Set(["and", "or", "in", "is", "not", "null", "like"]);
 
 /** How a column name is written in a filter: backtick-quoted unless it is a plain, non-keyword identifier. */
 export function columnToken(name: string): string {
-  return PLAIN_IDENT.test(name) && !KEYWORDS.has(name.toLowerCase()) ? name : `\`${name}\``;
+  return PLAIN_IDENT.test(name) && !KEYWORDS.has(name.toLowerCase()) ? name : `\`${name.replace(/`/g, "``")}\``;
 }
 const IDENT_POSITION = /(^|\(\s*|\b(and|or)\s+)$/i;
 
@@ -36,6 +36,7 @@ function currentWord(text: string, caret: number): { word: string; start: number
 }
 
 export function FilterBar({ columns, value, matches, error, onApply, onClear }: FilterBarProps) {
+  const inputId = useId();
   const [text, setText] = useState(value);
   const [caret, setCaret] = useState(value.length);
   const [highlight, setHighlight] = useState(0);
@@ -100,11 +101,11 @@ export function FilterBar({ columns, value, matches, error, onApply, onClear }: 
     <div className="filter-bar">
       <div className="filter-row">
         <img className="filter-icon" src={filterIcon} alt="" width={14} height={14} />
-        <label htmlFor="quick-filter" className="filter-label">Filter</label>
+        <label htmlFor={inputId} className="filter-label">Filter</label>
         <span className="filter-sep" aria-hidden="true" />
         <div className="filter-input-wrap">
           <input
-            id="quick-filter"
+            id={inputId}
             ref={inputRef}
             className="filter-input"
             spellCheck={false}

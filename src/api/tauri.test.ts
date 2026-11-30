@@ -15,7 +15,7 @@ vi.mock("@tauri-apps/api/core", () => ({
   },
 }));
 
-import { fetchPage, listDatabases, pickDatabaseFile, runQuery, targetColumns, targetSchemas } from "./tauri";
+import { cancelPage, fetchPage, listDatabases, pickDatabaseFile, runQuery, targetColumns, targetSchemas } from "./tauri";
 import type { AppError, PageRequest, RunOutcome, RunRequest, TablePage } from "./types";
 
 const req: PageRequest = {
@@ -43,7 +43,19 @@ describe("tauri api", () => {
     };
     impl = () => Promise.resolve(page);
     await expect(fetchPage(req)).resolves.toBe(page);
-    expect(calls).toEqual([["fetch_page", { req }]]);
+    expect(calls).toStrictEqual([["fetch_page", { req }]]);
+  });
+
+  it("passes an optional page load ID alongside the request or table", async () => {
+    impl = () => Promise.resolve(undefined);
+    await fetchPage(req, "load-a");
+    await cancelPage(req.table, "load-a");
+    await cancelPage(req.table);
+    expect(calls).toStrictEqual([
+      ["fetch_page", { req, loadId: "load-a" }],
+      ["cancel_page", { table: req.table, loadId: "load-a" }],
+      ["cancel_page", { table: req.table }],
+    ]);
   });
 
   it("runQuery passes a channel wired to the callback as onEvent", async () => {

@@ -492,6 +492,7 @@ impl Driver for SqliteDriver {
             None => None,
         };
         Ok(TablePage {
+            foreign_keys: structure.foreign_keys,
             columns: structure.columns,
             primary_key: structure.primary_key,
             editing: structure.editing,

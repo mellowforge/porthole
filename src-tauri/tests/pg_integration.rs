@@ -889,3 +889,197 @@ async fn stopping_a_page_waiting_on_a_lock_in_its_tiebreak_sends_no_row_query() 
     })
     .await;
 }
+
+#[tokio::test]
+async fn table_page_exposes_foreign_keys() {
+    for_each_pg(|p, pw| async move {
+        let d = driver(&p, &pw).await;
+        let orders = d.fetch_page(&page_req("fx", "orders", None, None, 0, 100)).await.unwrap();
+        let page = serde_json::to_value(orders).unwrap();
+        let fk = &page["foreignKeys"][0];
+        assert_eq!(fk["columns"], serde_json::json!(["user_id"]));
+        assert_eq!(fk["refTable"], serde_json::json!({"schema":"fx","name":"users"}));
+        assert_eq!(fk["refColumns"], serde_json::json!(["id"]));
+        let users = d.fetch_page(&page_req("fx", "users", Some("id = 2"), None, 0, 100)).await.unwrap();
+        assert_eq!(users.matches, Some(RowCount::Exact(1)));
+        assert_eq!(users.rows[0][0].as_deref(), Some("2"));
+        d.close().await;
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn foreign_keys_distinguish_a_visible_user_type_named_uuid() {
+    for_each_pg(|mut p, pw| async move {
+        common::exec(&common::url(&p, &pw),
+            "CREATE DOMAIN fx.uuid AS text; CREATE TABLE fx.domain_key (id fx.uuid PRIMARY KEY, builtin pg_catalog.uuid);
+             INSERT INTO fx.domain_key VALUES ('match', '463dec8d-05fd-4bf4-b3c6-d77f304216a2'), ('other', NULL);").await;
+        p.startup_sql = Some("SET search_path TO fx, pg_catalog".into());
+        let d = driver(&p, &pw).await;
+        let page = d.fetch_page(&page_req("fx", "domain_key", None, None, 0, 10)).await.unwrap();
+        assert_eq!(page.columns[0].cast_type, "fx.uuid");
+        assert_eq!(page.columns[1].cast_type, "pg_catalog.uuid");
+        let filter = "builtin = '463dec8d-05fd-4bf4-b3c6-d77f304216a2'";
+        let matched = d.fetch_page(&page_req("fx", "domain_key", Some(filter), None, 0, 10)).await.unwrap();
+        assert_eq!(matched.matches, Some(RowCount::Exact(1)));
+        assert_eq!(matched.rows.len(), 1);
+        assert_eq!(matched.rows[0][0].as_deref(), Some("match"));
+        d.close().await;
+    }).await;
+}
+
+#[tokio::test]
+async fn foreign_keys_keep_custom_comparators_in_structure_only() {
+    for_each_pg(|p, pw| async move {
+        common::exec(&common::url(&p, &pw), "
+            CREATE OPERATOR fx.=== (LEFTARG = int4, RIGHTARG = int4, PROCEDURE = int4eq);
+            CREATE OPERATOR CLASS fx.int_ops FOR TYPE int4 USING btree AS
+                OPERATOR 1 <, OPERATOR 2 <=, OPERATOR 3 fx.===, OPERATOR 4 >=, OPERATOR 5 >,
+                FUNCTION 1 btint4cmp(int4, int4);
+            CREATE TABLE fx.parent_key (id int4);
+            CREATE UNIQUE INDEX ON fx.parent_key (id fx.int_ops);
+            CREATE TABLE fx.child_key (pid int4 REFERENCES fx.parent_key(id));").await;
+        let d = driver(&p, &pw).await;
+        let req = page_req("fx", "child_key", None, None, 0, 10);
+        assert_eq!(d.table_structure(&req.table).await.unwrap().foreign_keys.len(), 1);
+        assert!(d.fetch_page(&req).await.unwrap().foreign_keys.is_empty());
+        d.close().await;
+    }).await;
+}
+
+#[tokio::test]
+async fn overlapping_page_loads_stop_by_id_or_by_table() {
+    use sqlx::Connection;
+    for_each_pg(|p, pw| async move {
+        let url = common::url(&p, &pw);
+        let d = std::sync::Arc::new(driver(&p, &pw).await);
+        common::exec(&url, "CREATE TABLE fx.locked_keys (id int PRIMARY KEY)").await;
+        let req = page_req("fx", "locked_keys", None, None, 0, 10);
+        let mut holder = sqlx::PgConnection::connect(&url).await.unwrap();
+        let mut watch = sqlx::PgConnection::connect(&url).await.unwrap();
+        let start = |id: Option<&'static str>| {
+            let (d, req) = (d.clone(), req.clone());
+            tokio::spawn(async move { d.fetch_page_scoped(&req, id).await })
+        };
+        let mut seen_queries = std::collections::HashSet::new();
+        for (scoped, other_id) in [(true, Some("caller-b")), (true, None), (false, Some("caller-b")), (false, None)] {
+            sqlx::raw_sql("BEGIN; LOCK TABLE fx.locked_keys IN ACCESS EXCLUSIVE MODE").execute(&mut holder).await.unwrap();
+            let first = start(Some("caller-a"));
+            let second = start(other_id);
+            let deadline = Instant::now() + Duration::from_secs(5);
+            loop {
+                let queries: Vec<String> = sqlx::query_scalar(
+                    "SELECT query FROM pg_stat_activity WHERE state = 'active' AND wait_event_type = 'Lock'
+                     AND left(query, 11) = '/* ts-page:'",
+                ).fetch_all(&mut watch).await.unwrap();
+                if queries.len() == 2 {
+                    assert!(queries.iter().all(|q| seen_queries.insert(q.clone())), "every request needs a fresh server tag");
+                    assert!(queries.iter().all(|q| !q.contains("caller-")), "caller IDs must stay out of SQL");
+                    break;
+                }
+                assert!(Instant::now() < deadline, "both loads must be waiting on the lock");
+                tokio::time::sleep(Duration::from_millis(30)).await;
+            }
+            if scoped {
+                let other = TableRef { schema: "fx".into(), name: "users".into() };
+                assert_eq!(d.cancel_pages_scoped(&other, Some("caller-a")).await.unwrap(), 0);
+                assert_eq!(d.cancel_pages_scoped(&req.table, Some("old-id")).await.unwrap(), 0);
+                let duplicate = tokio::time::timeout(Duration::from_secs(2), start(Some("caller-a"))).await
+                    .expect("a duplicate load ID should be rejected before waiting on the table").unwrap();
+                assert!(duplicate.is_err());
+                assert_eq!(d.cancel_pages_scoped(&req.table, Some("caller-a")).await.unwrap(), 1);
+            } else {
+                assert_eq!(d.cancel_pages(&req.table).await.unwrap(), 2);
+            }
+            let first = tokio::time::timeout(Duration::from_secs(5), first).await.expect("Stop must end the locked query");
+            assert!(first.unwrap().is_err());
+            sqlx::raw_sql("ROLLBACK").execute(&mut holder).await.unwrap();
+            let second = tokio::time::timeout(Duration::from_secs(5), second).await.expect("second fetch must settle").unwrap();
+            assert_eq!(second.is_ok(), scoped, "scoped Stop should spare the other page");
+        }
+        assert!(d.fetch_page_scoped(&req, Some("retry")).await.is_ok());
+        assert_eq!(d.cancel_pages_scoped(&req.table, Some("caller-a")).await.unwrap(), 0);
+        holder.close().await.unwrap();
+        watch.close().await.unwrap();
+        d.close().await;
+    }).await;
+}
+
+#[tokio::test]
+async fn navigation_excludes_classical_inheritance_sources_and_targets() {
+    for_each_pg(|p, pw| async move {
+        let url = common::url(&p, &pw);
+        common::exec(&url, "
+            CREATE TABLE fx.parent_key (id int PRIMARY KEY);
+            CREATE TABLE fx.parent_leaf () INHERITS (fx.parent_key);
+            CREATE TABLE fx.child_key (fk int REFERENCES fx.parent_key(id));
+            CREATE TABLE fx.source_key (fk int REFERENCES fx.users(id));
+            CREATE TABLE fx.source_leaf () INHERITS (fx.source_key);
+            INSERT INTO fx.parent_key VALUES (7);
+            INSERT INTO fx.parent_leaf VALUES (7);
+            INSERT INTO fx.child_key VALUES (7);
+            INSERT INTO fx.source_leaf VALUES (1000);").await;
+        let d = driver(&p, &pw).await;
+        for source in ["child_key", "source_key"] {
+            let req = page_req("fx", source, None, None, 0, 10);
+            assert_eq!(d.table_structure(&req.table).await.unwrap().foreign_keys.len(), 1);
+            assert!(d.fetch_page(&req).await.unwrap().foreign_keys.is_empty(), "{source}");
+        }
+        d.close().await;
+    }).await;
+}
+
+#[tokio::test]
+async fn navigation_excludes_visible_varchar_equality_overloads() {
+    for_each_pg(|mut p, pw| async move {
+        let url = common::url(&p, &pw);
+        common::exec(&url, "
+            CREATE TABLE fx.parent_key (id varchar PRIMARY KEY);
+            CREATE TABLE fx.child_key (fk varchar REFERENCES fx.parent_key(id));
+            INSERT INTO fx.parent_key VALUES ('a'), ('b');
+            INSERT INTO fx.child_key VALUES ('a');
+            CREATE FUNCTION fx.unrelated_eq(varchar, int) RETURNS boolean LANGUAGE sql IMMUTABLE AS 'SELECT true';
+            CREATE OPERATOR fx.= (LEFTARG = varchar, RIGHTARG = int, PROCEDURE = fx.unrelated_eq);").await;
+        p.startup_sql = Some("SET search_path TO fx, pg_catalog".into());
+        let d = driver(&p, &pw).await;
+        let req = page_req("fx", "child_key", None, None, 0, 10);
+        assert_eq!(d.fetch_page(&req).await.unwrap().foreign_keys.len(), 1);
+        for (left, right) in [("varchar", "varchar"), ("text", "varchar"), ("varchar", "text")] {
+            let ddl = format!("CREATE FUNCTION fx.alt_eq({left}, {right}) RETURNS boolean LANGUAGE sql IMMUTABLE AS 'SELECT true';
+                CREATE OPERATOR fx.= (LEFTARG = {left}, RIGHTARG = {right}, PROCEDURE = fx.alt_eq);");
+            common::exec(&url, &ddl).await;
+            let matches = d.fetch_page(&page_req("fx", "parent_key", Some("id = 'a'"), None, 0, 10)).await.unwrap();
+            assert_eq!(matches.rows.len(), 2, "{left}, {right}");
+            assert_eq!(d.table_structure(&req.table).await.unwrap().foreign_keys.len(), 1);
+            assert!(d.fetch_page(&req).await.unwrap().foreign_keys.is_empty(), "{left}, {right}");
+            common::exec(&url, &format!("DROP OPERATOR fx.= ({left}, {right}); DROP FUNCTION fx.alt_eq({left}, {right});")).await;
+        }
+        d.close().await;
+    }).await;
+}
+
+#[tokio::test]
+async fn navigation_follows_declared_partition_root_and_keeps_referencing_leaf() {
+    for_each_pg(|p, pw| async move {
+        let d = driver(&p, &pw).await;
+        if d.server_version().await.unwrap().starts_with("PostgreSQL 17") {
+            common::exec(&common::url(&p, &pw), "
+                CREATE TABLE fx.parent_key (id int PRIMARY KEY) PARTITION BY RANGE (id);
+                CREATE TABLE fx.parent_leaf PARTITION OF fx.parent_key DEFAULT;
+                CREATE TABLE fx.child_key (fk int REFERENCES fx.parent_key(id)) PARTITION BY RANGE (fk);
+                CREATE TABLE fx.child_leaf PARTITION OF fx.child_key DEFAULT;
+                CREATE TABLE fx.explicit_leaf_key (fk int REFERENCES fx.parent_leaf(id));").await;
+            for (source, target) in [("child_key", "parent_key"), ("child_leaf", "parent_key"), ("explicit_leaf_key", "parent_leaf")] {
+                let req = page_req("fx", source, None, None, 0, 10);
+                if source == "child_key" {
+                    let structure = d.table_structure(&req.table).await.unwrap();
+                    assert!(structure.foreign_keys.iter().any(|fk| fk.ref_table.name == "parent_leaf"));
+                }
+                let page = d.fetch_page(&req).await.unwrap();
+                let targets: Vec<_> = page.foreign_keys.iter().map(|fk| fk.ref_table.name.as_str()).collect();
+                assert_eq!(targets, [target], "{source}");
+            }
+        }
+        d.close().await;
+    }).await;
+}

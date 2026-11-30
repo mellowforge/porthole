@@ -1,4 +1,4 @@
-import { act, render, screen } from "@testing-library/react";
+import { act, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { CompactSelection, GridCellKind } from "@glideapps/glide-data-grid";
 import type { DataEditorProps, GridCell, GridSelection, TextCell } from "@glideapps/glide-data-grid";
 import { beforeEach, describe, expect, it, vi } from "vitest";
@@ -20,6 +20,11 @@ vi.mock("@glideapps/glide-data-grid", async (importOriginal) => {
   };
 });
 
+vi.mock("../api/tauri", () => ({ fetchPage: vi.fn(), tableStructure: vi.fn(), cancelPage: vi.fn() }));
+import * as api from "../api/tauri";
+import type { ConnectedInfo, TablePage } from "../api/types";
+import { type TableTab, useApp } from "../state/store";
+import { TableView } from "./TableView";
 import { mockSystemAppearance } from "../test/mockSystemAppearance";
 import { DataGrid, type DataGridProps } from "./DataGrid";
 
@@ -42,7 +47,6 @@ function editable(over: Partial<Editable> = {}): Editable {
     rowState: () => null,
     readOnlyColumn: () => false,
     onEdit: vi.fn(),
-    onContextMenu: vi.fn(),
     onDeleteRows: vi.fn(),
     ...over,
   };
@@ -143,6 +147,29 @@ describe("DataGrid editing", () => {
     expect(scrollTo).toHaveBeenLastCalledWith(0, 3, "vertical");
   });
 
+  it.each([false, true])("uses normalized selection and context cells with editable=%s", (canEdit) => {
+    const onSelectedCell = vi.fn();
+    const onCellMenu = vi.fn(() => true);
+    render(<DataGrid columns={columns} rows={rows} rowOffset={100} editable={canEdit ? editable() : undefined}
+      onSelectedCell={onSelectedCell} onCellMenu={onCellMenu} />);
+    const col = canEdit ? 1 : 2;
+    const current = { cell: [col, 1] as const, range: { x: col, y: 1, width: 1, height: 1 }, rangeStack: [] };
+    const next = { ...selection(CompactSelection.empty()), current };
+    act(() => h.props.onGridSelectionChange?.(next));
+    expect(onSelectedCell).toHaveBeenLastCalledWith({ row: 1, col: 1 });
+    expect(h.props.gridSelection).toEqual(next);
+    const e = { bounds: { x: 100, y: 30, width: 160, height: 30 }, localEventX: 9, localEventY: 8,
+      preventDefault: vi.fn(), cancel: vi.fn() };
+    h.props.onCellContextMenu?.([col, 1], e as never);
+    expect(onCellMenu).toHaveBeenLastCalledWith(1, 1, { x: 109, y: 38 }, expect.any(Function));
+    h.props.onKeyDown?.({ ...e, key: "F10", shiftKey: true } as never);
+    expect(onCellMenu).toHaveBeenLastCalledWith(1, 1, { x: 100, y: 60 }, expect.any(Function));
+    h.props.onCellContextMenu?.([canEdit ? -1 : 0, 1], e as never);
+    expect(onCellMenu).toHaveBeenCalledTimes(2);
+    act(() => h.props.onGridSelectionChange?.(selection(CompactSelection.fromSingleSelection(0))));
+    expect(onSelectedCell).toHaveBeenLastCalledWith(null);
+  });
+
   it("onDelete with row selection marks rows and returns false", () => {
     const ed = editable();
     render(<DataGrid columns={columns} rows={rows} rowOffset={0} editable={ed} />);
@@ -179,8 +206,8 @@ describe("DataGrid editing", () => {
   });
 
   it("right-click on a cell opens the menu at the pointer", () => {
-    const ed = editable();
-    render(<DataGrid columns={columns} rows={rows} rowOffset={0} editable={ed} />);
+    const onCellMenu = vi.fn(() => true);
+    render(<DataGrid columns={columns} rows={rows} rowOffset={0} editable={editable()} onCellMenu={onCellMenu} />);
     const preventDefault = vi.fn();
     h.props.onCellContextMenu?.([1, 0], {
       bounds: { x: 100, y: 200, width: 160, height: 30 },
@@ -189,7 +216,7 @@ describe("DataGrid editing", () => {
       preventDefault,
     } as never);
     expect(preventDefault).toHaveBeenCalled();
-    expect(ed.onContextMenu).toHaveBeenCalledWith(0, 1, { x: 112, y: 208 });
+    expect(onCellMenu).toHaveBeenCalledWith(0, 1, { x: 112, y: 208 }, expect.any(Function));
   });
 });
 
@@ -231,5 +258,98 @@ describe("DataGrid read-only cells (blob values)", () => {
     expect(cell(1, 0).readonly).toBe(false);
     hover(1, 0);
     expect(screen.queryByRole("tooltip")).toBeNull();
+  });
+});
+
+describe("TableView grid selection lifecycle", () => {
+  const table = { schema: "public", name: "orders" };
+  const page: TablePage = {
+    columns: ["id", "customer_id"].map((name) => ({
+      name, dataType: "int4", castType: "integer", fullType: "integer", isPrimaryKey: name === "id",
+      nullable: false, readOnly: false, default: null,
+    })),
+    primaryKey: ["id"], rows: [["101", "42"], ["102", "7"]], editing: { kind: "allowed" },
+    matches: null, total: { kind: "exact", value: 2 }, elapsedMs: 1,
+    foreignKeys: [{ name: "customer_fk", columns: ["customer_id"], refTable: { schema: "public", name: "customers" }, refColumns: ["id"] }],
+  };
+  async function start(readOnly = false) {
+    useApp.setState({ ...useApp.getInitialState(), screen: "workspace", active: { profile: { kind: "postgres", readOnly } } as ConnectedInfo }, true);
+    useApp.getState().openTable(table);
+    vi.mocked(api.fetchPage).mockReset().mockResolvedValue(page);
+    vi.mocked(api.tableStructure).mockResolvedValue({ ...page, relation: "table", indexes: [], foreignKeys: [] });
+    function Live() {
+      return <TableView tab={useApp((s) => s.tabs[0]) as TableTab} />;
+    }
+    render(<Live />);
+    await screen.findByTestId("editor");
+    if (!readOnly) {
+      choose(0);
+      expect(screen.getByRole("button", { name: "Open referenced row" })).toBeTruthy();
+    }
+  }
+  function choose(row: number) {
+    act(() => h.props.onGridSelectionChange?.({
+      ...selection(CompactSelection.empty()),
+      current: { cell: [1, row], range: { x: 1, y: row, width: 1, height: 1 }, rangeStack: [] },
+    }));
+  }
+  async function replacePage(foreignKeys: TablePage["foreignKeys"]) {
+    vi.mocked(api.fetchPage).mockResolvedValueOnce({ ...page, rows: [["201", "3"], ["202", "4"]], foreignKeys });
+    act(() => h.props.onHeaderClicked?.(0, {} as never));
+    await waitFor(() => expect(cell(0, 0).data).toBe("201"));
+  }
+
+  it("clears both the highlight and reference action on a Structure round trip", async () => {
+    await start();
+    fireEvent.click(screen.getByRole("button", { name: "Structure" }));
+    fireEvent.click(screen.getByRole("button", { name: "Data" }));
+    expect(h.props.gridSelection?.current).toBeUndefined();
+    expect(screen.queryByRole("button", { name: "Open referenced row" })).toBeNull();
+  });
+
+  it("clears the highlight and reference action on an applied page and preserves resized widths", async () => {
+    await start();
+    act(() => h.props.onColumnResize?.(h.props.columns[1], 222, 1, 222));
+    await replacePage(page.foreignKeys);
+    expect(h.props.gridSelection?.current).toBeUndefined();
+    expect(screen.queryByRole("button", { name: "Open referenced row" })).toBeNull();
+    expect((h.props.columns[1] as { width: number }).width).toBe(222);
+  });
+
+  it("preserves native read-only menus on ineligible cells and handles eligible cells", async () => {
+    await start(true);
+    for (const [col, handled] of [[1, false], [2, true]] as const) {
+      act(() => h.props.onGridSelectionChange?.({ ...selection(CompactSelection.empty()), current: {
+        cell: [col, 0], range: { x: col, y: 0, width: 1, height: 1 }, rangeStack: [],
+      } }));
+      const e = { key: "F10", shiftKey: true, bounds: { x: 48, y: 60, height: 30 }, localEventX: 2, localEventY: 3,
+        cancel: vi.fn(), preventDefault: vi.fn() };
+      act(() => h.props.onCellContextMenu?.([col, 0], e as never));
+      expect(e.preventDefault).toHaveBeenCalledTimes(handled ? 1 : 0);
+      act(() => h.props.onKeyDown?.(e as never));
+      expect(e.preventDefault).toHaveBeenCalledTimes(handled ? 2 : 0);
+      expect(e.cancel).toHaveBeenCalledTimes(handled ? 1 : 0);
+    }
+  });
+
+  it("keeps the displayed selection for keyboard editing when a replacement filter fails", async () => {
+    await start();
+    vi.mocked(api.fetchPage).mockRejectedValueOnce({ kind: "filter", message: "Unknown column" });
+    const filter = screen.getByRole("textbox", { name: "Filter" });
+    fireEvent.change(filter, { target: { value: "missing = 1" } });
+    fireEvent.keyDown(filter, { key: "Enter" });
+    await screen.findByText("Unknown column");
+    expect(h.props.gridSelection?.current?.cell).toEqual([1, 0]);
+    expect(screen.queryByRole("button", { name: "Open referenced row" })).toBeNull();
+  });
+
+  it("deletes the newly selected row with Shift+F10 after the last foreign key disappears", async () => {
+    await start();
+    await replacePage([]);
+    choose(1);
+    act(() => h.props.onKeyDown?.({ key: "F10", shiftKey: true, bounds: { x: 48, y: 60, height: 30 },
+      cancel: vi.fn(), preventDefault: vi.fn() } as never));
+    fireEvent.click(screen.getByRole("menuitem", { name: "Delete row" }));
+    expect((useApp.getState().tabs[0] as TableTab).pending.deletes).toEqual({ '["202"]': ["202"] });
   });
 });

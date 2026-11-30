@@ -27,7 +27,10 @@ export function Sidebar() {
   const refreshCatalog = useApp((s) => s.refreshCatalog);
   const refreshing = useApp((s) => s.catalogRefreshing);
   const openTable = useApp((s) => s.openTable);
-  const activeTabId = useApp((s) => s.activeTabId);
+  const selectedTable = useApp((s) => {
+    const t = s.tabs.find((x) => x.id === s.activeTabId);
+    return t?.kind === "table" ? t.table : null;
+  });
   const savedQueries = useApp((s) => s.savedQueries);
   const openSavedQuery = useApp((s) => s.openSavedQuery);
   const renameSavedQuery = useApp((s) => s.renameSavedQuery);
@@ -68,7 +71,7 @@ export function Sidebar() {
       setSavedError((e as { message?: string })?.message ?? String(e));
     }
   };
-  const isOpen = (name: string) => activeTabId === `${schema}.${name}`;
+  const isOpen = (name: string) => selectedTable?.schema === schema && selectedTable.name === name;
 
   return (
     <aside className="sidebar">
