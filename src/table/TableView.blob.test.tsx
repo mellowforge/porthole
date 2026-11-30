@@ -73,7 +73,7 @@ describe("blob cells", () => {
   it("Set NULL is disabled on a blob cell; Delete row still works", async () => {
     render(<Live />);
     await screen.findByTestId("grid");
-    act(() => grid.editable!.onContextMenu(0, 1, { x: 10, y: 10 }));
+    act(() => { grid.onCellMenu!(0, 1, { x: 10, y: 10 }, () => {}); });
     const setNull = screen.getByRole("menuitem", { name: "Set NULL" }) as HTMLButtonElement;
     expect(setNull.disabled).toBe(true);
     await userEvent.click(setNull);

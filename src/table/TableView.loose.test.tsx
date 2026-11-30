@@ -82,12 +82,12 @@ describe("rows whose keys have the same text", () => {
     expect(grid.editable!.cellValue(1, 1)).toEqual({ value: "text edited", edited: true });
     expect(grid.editable!.cellValue(0, 1)).toEqual({ value: "int five", edited: false });
 
-    act(() => grid.editable!.onContextMenu(1, 1, { x: 10, y: 10 }));
+    act(() => { grid.onCellMenu!(1, 1, { x: 10, y: 10 }, () => {}); });
     await userEvent.click(screen.getByRole("menuitem", { name: "Revert cell" }));
     expect(grid.editable!.cellValue(1, 1)).toEqual({ value: "text five", edited: false });
     expect(grid.editable!.rowState(0)).toBe("deleted");
 
-    act(() => grid.editable!.onContextMenu(0, 1, { x: 10, y: 10 }));
+    act(() => { grid.onCellMenu!(0, 1, { x: 10, y: 10 }, () => {}); });
     await userEvent.click(screen.getByRole("menuitem", { name: "Restore row" }));
     expect(grid.editable!.rowState(0)).toBeNull();
     expect(grid.editable!.rowState(1)).toBeNull();
@@ -114,7 +114,7 @@ describe("a row whose key is NULL", () => {
     expect(grid.editable!.cellValue(2, 1)).toEqual({ value: "null key", edited: false });
     expect(grid.editable!.rowState(2)).toBeNull();
 
-    act(() => grid.editable!.onContextMenu(2, 1, { x: 10, y: 10 }));
+    act(() => { grid.onCellMenu!(2, 1, { x: 10, y: 10 }, () => {}); });
     const setNull = screen.getByRole("menuitem", { name: "Set NULL" }) as HTMLButtonElement;
     const del = screen.getByRole("menuitem", { name: "Delete row" }) as HTMLButtonElement;
     expect(setNull.disabled).toBe(true);

@@ -31,7 +31,6 @@ export function useTableEditing(
   pending: PendingChanges,
   enabled: boolean,
   locked: boolean,
-  onContextMenu: Editable["onContextMenu"],
 ) {
   const editCell = useApp((s) => s.editCell);
   const revertCell = useApp((s) => s.revertCell);
@@ -100,7 +99,6 @@ export function useTableEditing(
       readOnlyColumn: (col) => locked || (data.columns[col]?.readOnly ?? true),
       readOnlyCell: (row, col) => (emptyKey(row) ? EMPTY_KEY_READ_ONLY : noEditType(row, col)),
       onEdit: (row, col, value) => !locked && setValue(row, col, value),
-      onContextMenu,
       onDeleteRows: (rows) => {
         if (locked) return;
         // Resolve every row first: removing a new row shifts the ones after it. ⌫ only marks rows;
@@ -136,7 +134,7 @@ export function useTableEditing(
       }));
     };
     return { editable, menuItems };
-  }, [enabled, locked, onContextMenu, data, pending, rowRef, tabId, editCell, editNewRow, revertCell, removeNewRow, toggleDeleteRow]);
+  }, [enabled, locked, data, pending, rowRef, tabId, editCell, editNewRow, revertCell, removeNewRow, toggleDeleteRow]);
 
   return { editable: ops?.editable, extraRows: ops ? pending.inserts.length : 0, editMenuItems: ops?.menuItems };
 }

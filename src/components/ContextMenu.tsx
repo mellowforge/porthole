@@ -17,7 +17,7 @@ export interface ContextMenuProps {
   onEscape?: () => void;
 }
 
-/** A menu at the pointer. Closes on Esc, outside click and item click. */
+/** A menu at the pointer or selected cell. Closes on Esc, outside click and item click. */
 export function ContextMenu({ x, y, items, note, onClose, onEscape }: ContextMenuProps) {
   const ref = useRef<HTMLDivElement>(null);
   const close = useRef(onClose);

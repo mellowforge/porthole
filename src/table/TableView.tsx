@@ -213,8 +213,9 @@ export function TableView({ tab }: { tab: TableTab }) {
   const page = useRef<PageSnapshot | null>(null);
   const [selectedCell, setSelectedCell] = useState<SourceCell | null>(null);
   const [menuAt, setMenuAt] = useState<{
-    cell: SourceCell; x: number; y: number; focusGrid?: () => void;
+    cell: SourceCell; x: number; y: number; focusGrid: () => void;
   } | null>(null);
+  const followAttempt = useRef(0);
   const [followError, setFollowError] = useState<string | null>(null);
   // Set once the load in flight has run for STOP_AFTER_MS; a new load starts the wait again.
   const [slow, setSlow] = useState(false);
@@ -352,15 +353,7 @@ export function TableView({ tab }: { tab: TableTab }) {
     if (r) guardedLoad({ filter: r.filter ?? null, sort: r.sort ?? null, page: r.page });
   };
 
-  const openCellMenu = useCallback((row: number, col: number, at: { x: number; y: number }, focusGrid?: () => void) => {
-    const s = useApp.getState();
-    const current = s.tabs.find((t) => t.id === tabId);
-    if (page.current && current?.kind === "table" && !current.saving && current.view.mode === "data" &&
-        s.activeTabId === tabId && s.updateAttempt === null) {
-      setMenuAt({ cell: { row, col, page: page.current }, ...at, focusGrid });
-    }
-  }, [tabId]);
-  const { editable, extraRows, editMenuItems } = useTableEditing(tabId, data, tab.pending, editingAllowed, locked, openCellMenu);
+  const { editable, extraRows, editMenuItems } = useTableEditing(tabId, data, tab.pending, editingAllowed, locked);
   useEffect(() => {
     if (locked || activeTabId !== tabId || mode !== "data" || updateAttempt !== null) setMenuAt(null);
   }, [locked, activeTabId, tabId, mode, updateAttempt]);
@@ -370,12 +363,13 @@ export function TableView({ tab }: { tab: TableTab }) {
     const current = s.tabs.find((t) => t.id === tabId);
     return cell.page === page.current && cell.page.sequence === seq.current &&
       s.screen === "workspace" && s.active?.profile === cell.page.profile && s.activeTabId === tabId &&
-      s.updateAttempt === null && current?.kind === "table" && current.view.mode === "data" &&
+      s.updateAttempt === null && s.leave === null && current?.kind === "table" && current.view.mode === "data" &&
       current.reloadNonce === tab.reloadNonce && !current.saving && unchangedCell(cell, current.pending);
   };
 
   const follow = async (cell: SourceCell, fk: ForeignKeyInfo, column: ColumnInfo) => {
     if (!profile || !isCurrent(cell)) return;
+    const attempt = ++followAttempt.current;
     setFollowError(null);
     const { data: fetched } = cell.page;
     const value = fetched.rows[cell.row][cell.col];
@@ -383,16 +377,18 @@ export function TableView({ tab }: { tab: TableTab }) {
     // Remember invalidation even if the user returns to this tab before the catalog answers.
     let stale = false;
     const unsubscribe = useApp.subscribe(() => { if (!isCurrent(cell)) stale = true; });
+    const stillCurrent = () => !stale && attempt === followAttempt.current && isCurrent(cell);
     try {
       const target = await api.tableStructure(fk.refTable);
-      if (stale || !isCurrent(cell)) return;
+      if (!stillCurrent()) return;
+      if (target.relation !== "table" && target.relation !== "partitioned") throw new Error("The referenced table is no longer available.");
       const targetColumn = target.columns.find((c) => c.name === fk.refColumns[0]);
       if (!targetColumn) throw new Error("The referenced column is no longer available.");
       const exact = foreignKeyFilter(profile.kind, column, targetColumn, value, storage);
       if (exact === null) throw new Error("This value cannot be matched exactly to the referenced column.");
       useApp.getState().openReference(fk.refTable, exact);
     } catch (e) {
-      if (!stale && isCurrent(cell)) setFollowError(errorMessage(e));
+      if (stillCurrent()) setFollowError(errorMessage(e));
     } finally {
       unsubscribe();
     }
@@ -411,10 +407,20 @@ export function TableView({ tab }: { tab: TableTab }) {
     }));
   };
   const selectedActions = referenceItems(selectedCell);
-  const menuItems = menuAt && menuAt.cell.page === page.current &&
-    activeTabId === tabId && !locked && updateAttempt === null ? [
-    ...referenceItems(menuAt.cell), ...(editMenuItems?.(menuAt.cell.row, menuAt.cell.col) ?? []),
-  ] : [];
+  const itemsAt = (cell: SourceCell) => {
+    const s = useApp.getState();
+    const current = s.tabs.find((t) => t.id === tabId);
+    if (cell.page !== page.current || current?.kind !== "table" || current.saving || current.view.mode !== "data" ||
+        s.activeTabId !== tabId || s.updateAttempt !== null || s.leave !== null) return [];
+    return [...referenceItems(cell), ...(editMenuItems?.(cell.row, cell.col) ?? [])];
+  };
+  const openCellMenu = (row: number, col: number, at: { x: number; y: number }, focusGrid: () => void) => {
+    const cell = page.current && { row, col, page: page.current };
+    if (!cell || itemsAt(cell).length === 0) return false;
+    setMenuAt({ cell, ...at, focusGrid });
+    return true;
+  };
+  const menuItems = menuAt ? itemsAt(menuAt.cell) : [];
 
   const columns = data?.columns ?? [];
   const count = data ? (data.matches ?? data.total) : null;
@@ -476,8 +482,8 @@ export function TableView({ tab }: { tab: TableTab }) {
               Rows here have no fixed order, so paging can repeat or skip a row.
             </p>
           )}
-          {followError && <div className="error-banner" role="alert">{followError}</div>}
           <div className="grid-area" data-loading={loading ? "true" : undefined}>
+            {followError && <div className="error-banner" role="alert">{followError}</div>}
             {error && (
               <div className="error-banner" role="alert">
                 <span>{error.message}</span>

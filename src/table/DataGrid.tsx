@@ -31,7 +31,7 @@ export interface DataGridProps {
   /** Changes only when the displayed page is replaced. */
   pageRevision?: number;
   onSelectedCell?: (cell: GridPosition | null) => void;
-  onCellMenu?: (row: number, col: number, at: { x: number; y: number }, focusGrid: () => void) => void;
+  onCellMenu?: (row: number, col: number, at: { x: number; y: number }, focusGrid: () => void) => boolean;
   columns: GridColumnInfo[];
   rows: (string | null)[][];
   /** Number of rows on earlier pages, used for the row-number column. */
@@ -51,7 +51,6 @@ export interface DataGridProps {
     /** Why one cell can't be edited (a blob value), shown when hovering it; `null` when it can. */
     readOnlyCell?(row: number, col: number): string | null;
     onEdit(row: number, col: number, value: string): void;
-    onContextMenu(row: number, col: number, at: { x: number; y: number }): void;
     onDeleteRows(rows: number[]): void;
   };
   /** New rows appended after the fetched rows. */
@@ -254,14 +253,12 @@ export function DataGrid({
 
   const onCellContextMenu = useCallback(
     ([col, row]: Item, e: CellClickedEventArgs) => {
-      if ((!editable && !onCellMenu) || col < first) return;
-      e.preventDefault();
+      if (col < first) return;
       // `bounds` is the cell in viewport coordinates and `localEvent*` the pointer inside it.
       const at = { x: e.bounds.x + e.localEventX, y: e.bounds.y + e.localEventY };
-      if (onCellMenu) onCellMenu(row, col - first, at, () => ref.current?.focus());
-      else editable?.onContextMenu(row, col - first, at);
+      if (onCellMenu?.(row, col - first, at, () => ref.current?.focus())) e.preventDefault();
     },
-    [editable, first, onCellMenu],
+    [first, onCellMenu],
   );
 
   // A read-only cell's note, under the cell (Glide draws cells on a canvas, so they have no `title`).
@@ -316,13 +313,14 @@ export function DataGrid({
           setSelected({ pageRevision, selection: next });
           onSelectedCell?.(selectedPosition(next));
         } : undefined}
-        onCellContextMenu={editable || onCellMenu ? onCellContextMenu : undefined}
+        onCellContextMenu={onCellMenu ? onCellContextMenu : undefined}
         onKeyDown={onCellMenu && ((e) => {
           const cell = selectedPosition(selection);
           if (!cell || !e.bounds || !(e.key === "ContextMenu" || (e.shiftKey && e.key === "F10"))) return;
-          e.cancel();
-          e.preventDefault();
-          onCellMenu(cell.row, cell.col, { x: e.bounds.x, y: e.bounds.y + e.bounds.height }, () => ref.current?.focus());
+          if (onCellMenu(cell.row, cell.col, { x: e.bounds.x, y: e.bounds.y + e.bounds.height }, () => ref.current?.focus())) {
+            e.cancel();
+            e.preventDefault();
+          }
         })}
         onColumnResize={(col, newSize) => {
           if (col.id && col.id !== "__row") setWidths((w) => ({ ...w, [col.id as string]: newSize }));

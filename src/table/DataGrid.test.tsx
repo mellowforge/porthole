@@ -47,7 +47,6 @@ function editable(over: Partial<Editable> = {}): Editable {
     rowState: () => null,
     readOnlyColumn: () => false,
     onEdit: vi.fn(),
-    onContextMenu: vi.fn(),
     onDeleteRows: vi.fn(),
     ...over,
   };
@@ -150,7 +149,7 @@ describe("DataGrid editing", () => {
 
   it.each([false, true])("uses normalized selection and context cells with editable=%s", (canEdit) => {
     const onSelectedCell = vi.fn();
-    const onCellMenu = vi.fn();
+    const onCellMenu = vi.fn(() => true);
     render(<DataGrid columns={columns} rows={rows} rowOffset={100} editable={canEdit ? editable() : undefined}
       onSelectedCell={onSelectedCell} onCellMenu={onCellMenu} />);
     const col = canEdit ? 1 : 2;
@@ -207,8 +206,8 @@ describe("DataGrid editing", () => {
   });
 
   it("right-click on a cell opens the menu at the pointer", () => {
-    const ed = editable();
-    render(<DataGrid columns={columns} rows={rows} rowOffset={0} editable={ed} />);
+    const onCellMenu = vi.fn(() => true);
+    render(<DataGrid columns={columns} rows={rows} rowOffset={0} editable={editable()} onCellMenu={onCellMenu} />);
     const preventDefault = vi.fn();
     h.props.onCellContextMenu?.([1, 0], {
       bounds: { x: 100, y: 200, width: 160, height: 30 },
@@ -217,7 +216,7 @@ describe("DataGrid editing", () => {
       preventDefault,
     } as never);
     expect(preventDefault).toHaveBeenCalled();
-    expect(ed.onContextMenu).toHaveBeenCalledWith(0, 1, { x: 112, y: 208 });
+    expect(onCellMenu).toHaveBeenCalledWith(0, 1, { x: 112, y: 208 }, expect.any(Function));
   });
 });
 
@@ -273,8 +272,8 @@ describe("TableView grid selection lifecycle", () => {
     matches: null, total: { kind: "exact", value: 2 }, elapsedMs: 1,
     foreignKeys: [{ name: "customer_fk", columns: ["customer_id"], refTable: { schema: "public", name: "customers" }, refColumns: ["id"] }],
   };
-  async function start() {
-    useApp.setState({ ...useApp.getInitialState(), screen: "workspace", active: { profile: { kind: "postgres" } } as ConnectedInfo }, true);
+  async function start(readOnly = false) {
+    useApp.setState({ ...useApp.getInitialState(), screen: "workspace", active: { profile: { kind: "postgres", readOnly } } as ConnectedInfo }, true);
     useApp.getState().openTable(table);
     vi.mocked(api.fetchPage).mockReset().mockResolvedValue(page);
     vi.mocked(api.tableStructure).mockResolvedValue({ ...page, relation: "table", indexes: [], foreignKeys: [] });
@@ -283,8 +282,10 @@ describe("TableView grid selection lifecycle", () => {
     }
     render(<Live />);
     await screen.findByTestId("editor");
-    choose(0);
-    expect(screen.getByRole("button", { name: "Open referenced row" })).toBeTruthy();
+    if (!readOnly) {
+      choose(0);
+      expect(screen.getByRole("button", { name: "Open referenced row" })).toBeTruthy();
+    }
   }
   function choose(row: number) {
     act(() => h.props.onGridSelectionChange?.({
@@ -313,6 +314,22 @@ describe("TableView grid selection lifecycle", () => {
     expect(h.props.gridSelection?.current).toBeUndefined();
     expect(screen.queryByRole("button", { name: "Open referenced row" })).toBeNull();
     expect((h.props.columns[1] as { width: number }).width).toBe(222);
+  });
+
+  it("preserves native read-only menus on ineligible cells and handles eligible cells", async () => {
+    await start(true);
+    for (const [col, handled] of [[1, false], [2, true]] as const) {
+      act(() => h.props.onGridSelectionChange?.({ ...selection(CompactSelection.empty()), current: {
+        cell: [col, 0], range: { x: col, y: 0, width: 1, height: 1 }, rangeStack: [],
+      } }));
+      const e = { key: "F10", shiftKey: true, bounds: { x: 48, y: 60, height: 30 }, localEventX: 2, localEventY: 3,
+        cancel: vi.fn(), preventDefault: vi.fn() };
+      act(() => h.props.onCellContextMenu?.([col, 0], e as never));
+      expect(e.preventDefault).toHaveBeenCalledTimes(handled ? 1 : 0);
+      act(() => h.props.onKeyDown?.(e as never));
+      expect(e.preventDefault).toHaveBeenCalledTimes(handled ? 2 : 0);
+      expect(e.cancel).toHaveBeenCalledTimes(handled ? 1 : 0);
+    }
   });
 
   it("keeps the displayed selection for keyboard editing when a replacement filter fails", async () => {

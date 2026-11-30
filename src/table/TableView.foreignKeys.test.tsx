@@ -38,7 +38,7 @@ function Live() {
   return <><Tabs />{tabs.map((t) => t.kind === "table" && <div key={t.id} hidden={active !== t.id}><TableView tab={t} /></div>)}</>;
 }
 const select = (row = 0, col = 1) => act(() => grid.onSelectedCell?.({ row, col }));
-const menu = () => act(() => grid.onCellMenu?.(0, 1, { x: 10, y: 20 }, focusGrid));
+const menu = () => act(() => { grid.onCellMenu?.(0, 1, { x: 10, y: 20 }, focusGrid); });
 const fetch = vi.mocked(api.fetchPage);
 const catalog = vi.mocked(api.tableStructure);
 const activeProfile = () => ({ profile: { id: "p", kind: "postgres", readOnly: false } } as ConnectedInfo);
@@ -48,28 +48,43 @@ beforeEach(() => {
   fetch.mockResolvedValue(page);
   catalog.mockResolvedValue(structure);
 });
-async function start() {
+async function start(rows = "101|42,102|") {
   render(<Live />);
-  await screen.findByText("101|42,102|");
+  await screen.findByText(rows);
 }
 it("opens the verified qualified target with a filter on its first request, focuses it, and retries the same empty result", async () => {
-  fetch.mockResolvedValueOnce(page).mockRejectedValueOnce(new Error("offline")).mockResolvedValue({
-    ...page, columns: structure.columns, rows: [], foreignKeys: [], matches: { kind: "exact", value: 0 },
+  const child = { schema: "main", name: "orders" };
+  const parent = { schema: "main", name: "customers" };
+  const sourceTab = { ...source, id: "main.orders", table: child };
+  useApp.setState({
+    active: { ...activeProfile(), profile: { ...activeProfile().profile, kind: "sqlite" } },
+    tabs: [sourceTab], activeTabId: sourceTab.id,
   });
-  await start();
+  const parentColumn = { ...int("customer code"), dataType: "TEXT", fullType: "TEXT", castType: "text" };
+  const exact = "`customer code` = 'O''Neil'";
+  const targetColumns = [int("id"), parentColumn];
+  catalog.mockResolvedValue({ ...structure, columns: targetColumns });
+  fetch.mockResolvedValueOnce({
+    ...page, columns: [int("id"), { ...parentColumn, name: "customer_id" }],
+    foreignKeys: [{ ...fk, refTable: parent, refColumns: ["customer code"] }],
+    cellTypes: ["it", "in"], rows: [["101", "O'Neil"], ["102", null]],
+  }).mockRejectedValueOnce(new Error("offline")).mockResolvedValue({
+    ...page, columns: targetColumns, rows: [], foreignKeys: [], matches: { kind: "exact", value: 0 },
+  });
+  await start("101|O'Neil,102|");
   act(() => grid.editable?.onEdit(0, 0, "111"));
   select();
   expect(catalog).not.toHaveBeenCalled();
   fireEvent.click(screen.getByRole("button", { name: open }));
-  const ref = await screen.findByRole("tab", { name: /sales.customers · id = 42/ });
+  const ref = await screen.findByRole("tab", { name: /main.customers · `customer code` = 'O''Neil'/ });
   expect(document.activeElement).toBe(ref);
-  expect(catalog).toHaveBeenCalledExactlyOnceWith(target);
-  expect(fetch.mock.calls.map(([r]) => [r.table, r.filter])).toEqual([[source.table, null], [target, "id = 42"]]);
-  expect((useApp.getState().tabs[0] as TableTab).pending.edits['["101"]'].values).toEqual({ id: "111" });
-  expect((screen.getByRole("textbox", { name: "Filter" }) as HTMLInputElement).value).toBe("id = 42");
+  expect(catalog).toHaveBeenCalledExactlyOnceWith(parent);
+  expect(fetch.mock.calls.map(([r]) => [r.table, r.filter])).toEqual([[child, null], [parent, exact]]);
+  expect((useApp.getState().tabs[0] as TableTab).pending.edits['[["101"],{"id":"i"}]'].values).toEqual({ id: "111" });
+  expect((screen.getByRole("textbox", { name: "Filter" }) as HTMLInputElement).value).toBe(exact);
   fireEvent.click(await screen.findByRole("button", { name: "Retry" }));
   await screen.findByText("0 rows · filtered from 2");
-  expect(fetch.mock.calls[2][0]).toMatchObject({ table: target, page: 0, filter: "id = 42" });
+  expect(fetch.mock.calls[2][0]).toMatchObject({ table: parent, page: 0, filter: exact });
 });
 it("offers distinguishable read-only menu choices and restores focus only on Escape", async () => {
   useApp.setState({ active: { ...activeProfile(), profile: { ...activeProfile().profile, readOnly: true } } });
@@ -143,13 +158,16 @@ it("removes the previous page menu on reload", async () => {
   await waitFor(() => expect(screen.queryByRole("menu")).toBeNull());
   expect(catalog).not.toHaveBeenCalled();
 });
-it.each(["missing", "unsupported", "error"])("keeps the source open and explains a %s target", async (reason) => {
+it.each(["missing", "unsupported", "view", "error"])("keeps the source open and explains a %s target", async (reason) => {
   if (reason === "error") catalog.mockRejectedValueOnce(new Error("catalog offline"));
+  else if (reason === "view") catalog.mockResolvedValueOnce({ ...structure, relation: "view" });
   else catalog.mockResolvedValueOnce({ ...structure, columns: reason === "missing" ? [] : [{ ...int("id"), castType: "numeric" }] });
   await start();
   select();
   fireEvent.click(screen.getByRole("button", { name: open }));
-  expect((await screen.findByRole("alert")).textContent).toMatch(reason === "error" ? /catalog offline/ : /column|exact/i);
+  const alert = await screen.findByRole("alert");
+  expect(alert.textContent).toMatch(reason === "error" ? /catalog offline/ : /column|exact|table/i);
+  expect(alert.closest(".grid-area")).not.toBeNull();
   expect(useApp.getState().tabs).toHaveLength(1);
 });
 it("mock orders follow to exactly their customer among multiple customers", async () => {
@@ -221,4 +239,50 @@ it("ignores a context menu requested during a save even after the save unlocks",
   menu();
   act(() => useApp.setState({ tabs: [source] }));
   expect(screen.queryByRole("menu")).toBeNull();
+});
+
+
+it("does not follow the first pair of a composite relationship", async () => {
+  fetch.mockResolvedValueOnce({ ...page, foreignKeys: [{ ...fk, columns: ["customer_id", "id"], refColumns: ["id", "region"] }] });
+  await start();
+  select();
+  expect(screen.queryByRole("button", { name: open })).toBeNull();
+  menu();
+  expect(screen.queryByRole("menuitem", { name: open })).toBeNull();
+  expect(screen.getByRole("menuitem", { name: "Delete row" })).toBeTruthy();
+  expect(catalog).not.toHaveBeenCalled();
+});
+
+it("discards a lookup after a dirty sort asks to leave and the user cancels", async () => {
+  let finish!: (s: TableStructure) => void;
+  catalog.mockReturnValueOnce(new Promise((r) => { finish = r; }));
+  await start();
+  act(() => grid.editable!.onEdit(0, 0, "111"));
+  select();
+  fireEvent.click(screen.getByRole("button", { name: open }));
+  act(() => grid.onHeaderClick!("id"));
+  expect(useApp.getState().leave?.stage).toBe("edits");
+  await act(() => useApp.getState().resolveLeave("cancel"));
+  await act(async () => finish(structure));
+  expect(useApp.getState().tabs).toHaveLength(1);
+  expect((useApp.getState().tabs[0] as TableTab).pending.edits['["101"]'].values).toEqual({ id: "111" });
+});
+
+it.each(["success", "error"])("honors the last target choice when the first replies with %s", async (outcome) => {
+  const other = { schema: "other", name: "customers" };
+  fetch.mockResolvedValueOnce({ ...page, foreignKeys: [fk, { ...fk, name: "payer_fk", refTable: other }] });
+  let first!: () => void;
+  let second!: (s: TableStructure) => void;
+  catalog.mockReturnValueOnce(new Promise((resolve, reject) => {
+    first = () => outcome === "success" ? resolve(structure) : reject(new Error("earlier failure"));
+  })).mockReturnValueOnce(new Promise((r) => { second = r; }));
+  await start();
+  select();
+  fireEvent.click(screen.getByRole("button", { name: /sales.customers/ }));
+  fireEvent.click(screen.getByRole("button", { name: /other.customers/ }));
+  await act(async () => first());
+  expect(useApp.getState().tabs).toHaveLength(1);
+  expect(screen.queryByRole("alert")).toBeNull();
+  await act(async () => second({ ...structure, relation: "partitioned" }));
+  expect(fetch.mock.lastCall?.[0]).toMatchObject({ table: other, filter: "id = 42" });
 });
