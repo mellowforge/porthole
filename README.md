@@ -47,16 +47,23 @@ Notes:
 ## Not yet
 
 - SQL Server
-- Auto-update: to upgrade, download the new version and replace the app
 
 ## Install
 
 ### macOS (stable)
 
-1. Download `Porthole_1.3.0_universal.dmg` from the [Porthole 1.3.0 stable release](https://github.com/mellowforge/porthole/releases/tag/v1.3.0).
-2. Open it and drag Porthole to Applications.
+1. Download the universal DMG for the latest stable macOS release. [Porthole releases](https://github.com/mellowforge/porthole/releases)
+2. Quit Porthole if it’s running, then open the DMG and drag Porthole to Applications. If Finder asks, replace the existing app.
 
 Porthole needs macOS 13.3 or later. The build is universal (Apple Silicon and Intel), signed and notarized.
+
+#### Update Porthole
+
+Automatic updates start with Porthole 1.4.0. If you have an earlier version, install the first updater-enabled stable build or a later stable build from its DMG when available.
+
+Porthole checks once when it launches and only shows a prompt if it finds a newer stable version. Choose **Porthole → Check for Updates…** to check again and see the result, including when you’re up to date or the check fails. When an update is available, choose **Later** to keep working or **Download and Restart** to install it. Porthole verifies the download first, then asks you to resolve pending edits and open transactions in each window. You can cancel the restart from those prompts. Any saves or commits you already completed still apply. Porthole restarts after the installation succeeds.
+
+If an update fails, retry from the menu or quit and replace the app from the latest stable DMG. If the failure dialog gives you a path to a saved copy of the previous app, you can quit and move that copy back to the destination shown in the dialog. Replacing the app keeps your profiles and Keychain entries. Before trying an older version, quit and back up your app data. To roll back after a data format change, use a snapshot taken before the update.
 
 ### Windows and Linux (testing only)
 
@@ -64,6 +71,8 @@ The [Porthole 1.3.0 prerelease](https://github.com/mellowforge/porthole/releases
 
 - [Windows x64 installer (unsigned, testing only)](https://github.com/mellowforge/porthole/releases/download/v1.3.0-testing/Porthole_1.3.0_x64-setup.exe)
 - [Linux amd64 `.deb` (testing only)](https://github.com/mellowforge/porthole/releases/download/v1.3.0-testing/Porthole_1.3.0_amd64.deb)
+
+To upgrade a testing build, quit Porthole and run the newer installer on Windows or install the newer `.deb` with `apt` on Linux.
 
 ## Where your data lives
 
