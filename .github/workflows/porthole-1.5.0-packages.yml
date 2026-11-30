@@ -1,0 +1,137 @@
+name: Porthole 1.5.0 testing packages
+
+on:
+  push:
+    branches: [codex/release-1.5.0-builds]
+    paths: ['.github/workflows/porthole-1.5.0-packages.yml']
+
+permissions:
+  contents: read
+
+env:
+  RELEASE_COMMIT: '277fa49ceaf0e3b3527203ce5df1fa8c4e8ad80c'
+  RELEASE_VERSION: '1.5.0'
+
+jobs:
+  windows-x64:
+    name: Windows x64 testing package
+    runs-on: windows-2025
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ env.RELEASE_COMMIT }}
+          persist-credentials: false
+      - name: Check release source
+        shell: bash
+        run: |
+          test "$(git rev-parse HEAD)" = "$RELEASE_COMMIT"
+          git status --porcelain
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+      - run: rustup toolchain install stable --profile minimal --target x86_64-pc-windows-msvc
+      - run: npm ci
+      - name: Build the unsigned NSIS installer
+        run: npm run tauri build -- --target x86_64-pc-windows-msvc --bundles nsis --no-sign -- --locked
+      - name: Verify installation, startup and uninstall
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $asset = "Porthole_${env:RELEASE_VERSION}_x64-setup.exe"
+          $installer = Get-Item "src-tauri/target/x86_64-pc-windows-msvc/release/bundle/nsis/$asset"
+          $install = Join-Path $env:RUNNER_TEMP 'porthole-testing-1.5.0'
+          $setup = Start-Process $installer.FullName -ArgumentList @('/S', "/D=$install") -Wait -PassThru
+          if ($setup.ExitCode -ne 0) { throw "Installer exited with $($setup.ExitCode)" }
+          $app = Start-Process (Join-Path $install 'porthole.exe') -PassThru
+          try {
+            $deadline = (Get-Date).AddSeconds(30)
+            do {
+              Start-Sleep -Seconds 1
+              $app.Refresh()
+              if ($app.HasExited) { throw "Porthole exited with $($app.ExitCode)" }
+            } while ($app.MainWindowHandle -eq 0 -and (Get-Date) -lt $deadline)
+            if ($app.MainWindowHandle -eq 0) { throw 'Porthole did not open a main window' }
+          } finally {
+            if (!$app.HasExited) { Stop-Process -Id $app.Id; $app.WaitForExit() }
+          }
+          $uninstall = Start-Process (Join-Path $install 'uninstall.exe') -ArgumentList '/S' -Wait -PassThru
+          if ($uninstall.ExitCode -ne 0) { throw "Uninstaller exited with $($uninstall.ExitCode)" }
+          if (Test-Path (Join-Path $install 'porthole.exe')) { throw 'Porthole is still installed' }
+          New-Item -ItemType Directory deliverables
+          Copy-Item $installer.FullName "deliverables/$asset"
+          "$((Get-FileHash "deliverables/$asset").Hash.ToLowerInvariant())  $asset" |
+            Set-Content -Encoding utf8 deliverables/package.sha256
+          (git rev-parse HEAD) | Set-Content -Encoding utf8 deliverables/source-commit.txt
+      - uses: actions/upload-artifact@v4
+        with:
+          name: porthole-windows-x64
+          path: deliverables/
+          if-no-files-found: error
+          compression-level: 0
+
+  linux-amd64:
+    name: Linux amd64 testing package
+    runs-on: ubuntu-22.04
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ env.RELEASE_COMMIT }}
+          persist-credentials: false
+      - name: Check release source
+        run: |
+          test "$(git rev-parse HEAD)" = "$RELEASE_COMMIT"
+          git status --porcelain
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+      - run: rustup toolchain install stable --profile minimal --target x86_64-unknown-linux-gnu
+      - name: Install Tauri build and smoke-test dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y build-essential pkg-config libwebkit2gtk-4.1-dev libgtk-3-dev libxdo-dev libssl-dev libayatana-appindicator3-dev librsvg2-dev libdbus-1-dev xvfb xauth x11-utils
+      - run: npm ci
+      - name: Build the Debian package
+        run: npm run tauri build -- --target x86_64-unknown-linux-gnu --bundles deb -- --locked
+      - name: Verify package, installation, startup and uninstall
+        shell: bash
+        run: |
+          shopt -s nullglob
+          packages=(src-tauri/target/x86_64-unknown-linux-gnu/release/bundle/deb/*.deb)
+          test "${#packages[@]}" -eq 1
+          package="${packages[0]}"
+          package_id="$(dpkg-deb -f "$package" Package)"
+          test "$(dpkg-deb -f "$package" Architecture)" = amd64
+          test "$(dpkg-deb -f "$package" Version)" = "$RELEASE_VERSION"
+          sudo apt-get install -y "./$package"
+          mkdir -p "$RUNNER_TEMP/porthole-smoke-data"
+          export XDG_DATA_HOME="$RUNNER_TEMP/porthole-smoke-data"
+          dbus-run-session -- xvfb-run -a bash -e -c '
+            porthole > "$RUNNER_TEMP/porthole-run.log" 2>&1 &
+            app_pid=$!
+            trap "kill $app_pid 2>/dev/null || true" EXIT
+            for i in $(seq 1 30); do
+              kill -0 "$app_pid" || { cat "$RUNNER_TEMP/porthole-run.log"; exit 1; }
+              if xwininfo -root -tree | grep -Fi "Porthole"; then exit 0; fi
+              sleep 1
+            done
+            cat "$RUNNER_TEMP/porthole-run.log"
+            exit 1
+          '
+          sudo apt-get remove -y "$package_id"
+          if command -v porthole >/dev/null; then
+            echo 'Porthole is still installed'
+            exit 1
+          fi
+          mkdir deliverables
+          asset="Porthole_${RELEASE_VERSION}_amd64.deb"
+          cp "$package" "deliverables/$asset"
+          (cd deliverables && sha256sum "$asset" > package.sha256)
+          git rev-parse HEAD > deliverables/source-commit.txt
+      - uses: actions/upload-artifact@v4
+        with:
+          name: porthole-linux-amd64
+          path: deliverables/
+          if-no-files-found: error
+          compression-level: 0
