@@ -1,13 +1,18 @@
 import type { CellTypeCode, ColumnInfo, DbKind } from "../api/types";
 import { columnToken } from "./FilterBar";
 
-const pgTypes = new Map([
-  ["int2", "smallint"], ["int4", "integer"], ["int8", "bigint"],
-  ["text", "text"], ["varchar", "character varying"], ["uuid", "uuid"],
+// Numeric entries carry the native integer width in bits.
+type Scalar = "text" | "fixedText" | "uuid" | number;
+const pgTypes = new Map<string, { cast: string; scalar: Scalar }>([
+  ["int2", { cast: "smallint", scalar: 16 }], ["int4", { cast: "integer", scalar: 32 }],
+  ["int8", { cast: "bigint", scalar: 64 }], ["text", { cast: "text", scalar: "text" }],
+  ["varchar", { cast: "character varying", scalar: "text" }], ["uuid", { cast: "uuid", scalar: "uuid" }],
 ]);
-const pgIntegerBits = new Map([["int2", 16], ["int4", 32], ["int8", 64]]);
-const mysqlIntegerBits = new Map([["tinyint", 8], ["smallint", 16], ["mediumint", 24], ["int", 32], ["bigint", 64]]);
-const mysqlStrings = new Set(["char", "varchar", "tinytext", "text", "mediumtext", "longtext"]);
+const mysqlTypes = new Map<string, Scalar>([
+  ["tinyint", 8], ["smallint", 16], ["mediumint", 24], ["int", 32], ["bigint", 64],
+  ["char", "fixedText"], ["varchar", "text"], ["tinytext", "text"], ["text", "text"],
+  ["mediumtext", "text"], ["longtext", "text"], ["uuid", "uuid"],
+]);
 const canonicalUuid = /^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/;
 
 function fitsInteger(value: string, bits: number, unsigned: boolean): boolean {
@@ -17,24 +22,28 @@ function fitsInteger(value: string, bits: number, unsigned: boolean): boolean {
   return n >= (unsigned ? 0n : -limit) && n < limit;
 }
 
-type LiteralKind = "integer" | "text" | "uuid";
+type LiteralKind = "integer" | "text" | "fixedText" | "uuid";
 
 function nativeLiteral(kind: "postgres" | "mysql", column: ColumnInfo, value: string): LiteralKind | null {
   const { dataType, castType, fullType } = column;
+  let scalar: Scalar | undefined;
   if (kind === "postgres") {
     // format_type qualifies a built-in shadowed on search_path, using its catalog name.
     const builtin = pgTypes.get(dataType);
-    if (!builtin || (castType !== builtin && castType !== `pg_catalog.${dataType}`)) return null;
-    if (dataType === "text" || dataType === "varchar") return "text";
-  } else if (mysqlStrings.has(dataType)) {
-    return "text";
+    if (!builtin || (castType !== builtin.cast && castType !== `pg_catalog.${dataType}`)) return null;
+    scalar = builtin.scalar;
+  } else {
+    // CHAR projection trims padding. A NO PAD FK across fixed/variable types can compare stored spaces.
+    scalar = mysqlTypes.get(dataType);
   }
-  if (dataType === "uuid") return canonicalUuid.test(value) ? "uuid" : null;
-  const bits = (kind === "postgres" ? pgIntegerBits : mysqlIntegerBits).get(dataType);
-  return bits && fitsInteger(value, bits, kind === "mysql" && /\bunsigned\b/i.test(fullType)) ? "integer" : null;
+  if (typeof scalar === "number") {
+    return fitsInteger(value, scalar, kind === "mysql" && /\bunsigned\b/i.test(fullType)) ? "integer" : null;
+  }
+  if (scalar === "uuid" && !canonicalUuid.test(value)) return null;
+  return scalar ?? null;
 }
 
-/** Builds an equality filter only when both the fetched cell and parent comparison are lossless. */
+/** Checks the scalar types and fetched value of a single-column relationship candidate. */
 export function foreignKeyFilter(
   kind: DbKind, sourceColumn: ColumnInfo, targetColumn: ColumnInfo, value: string | null,
   storageType?: CellTypeCode | null,

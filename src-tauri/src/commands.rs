@@ -401,7 +401,8 @@ pub async fn fetch_page(
     driver.fetch_page_scoped(&req, load_id.as_deref()).await
 }
 
-/// Stops the requested load of `table`; legacy callers without an ID stop all loads of the relation.
+/// Marks registered loads that match the table and optional ID, then attempts server cancellation.
+/// Returns the number of matching registrations.
 #[tauri::command]
 pub async fn cancel_page(
     window: tauri::Window,

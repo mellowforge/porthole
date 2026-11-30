@@ -1074,8 +1074,8 @@ impl Driver for PostgresDriver {
         self.cancel_pages_scoped(table, None).await
     }
 
-    /// Marks matching loads of `table` stopped (none sends another query) and cancels on the server
-    /// the queries they already sent. Returns how many loads it stopped: 0 when none was loading.
+    /// Marks matching registrations and attempts to cancel their tagged queries visible on the server.
+    /// Returns the registration count, including loads whose query is not visible yet.
     /// The cancel runs on a fresh connection, not the pool: slow pages may hold every pooled one.
     async fn cancel_pages_scoped(&self, table: &TableRef, load_id: Option<&str>) -> AppResult<u32> {
         let (stopped, sent) = {

@@ -877,3 +877,24 @@ async fn foreign_keys_strict_any_filter_preserves_storage() {
     }
     d.close().await;
 }
+
+#[tokio::test]
+async fn user_pragma_table_list_preserves_ordinary_and_strict_any_columns() {
+    let (dir, path) = sqlite_fixture();
+    setup(&path, "CREATE TABLE pragma_table_list (x text);");
+    let attached = dir.path().join("other.sqlite");
+    setup(&attached, r#"CREATE TABLE "mixed""key" (k ANY PRIMARY KEY) STRICT; INSERT INTO "mixed""key" VALUES (5), ('5');"#);
+    let mut profile = sqlite_profile(&path, false);
+    let file = attached.to_string_lossy().replace('\'', "''");
+    profile.startup_sql = Some(format!(r#"ATTACH '{file}' AS "with""quote""#));
+    let d = connect_sqlite(&profile).await.unwrap();
+    let orders = d.fetch_page(&page_req("orders", None, None, 0, 10)).await.unwrap();
+    assert_eq!(orders.columns[0].name, "id");
+    let mut req = page_req("mixed\"key", Some("k = 5"), None, 0, 10);
+    req.table.schema = "with\"quote".into();
+    let mixed = d.fetch_page(&req).await.unwrap();
+    assert_eq!(mixed.columns[0].cast_type, "blob");
+    assert_eq!(mixed.cell_types.unwrap(), ["i"]);
+    assert_eq!(mixed.matches, Some(RowCount::Exact(1)));
+    d.close().await;
+}

@@ -912,12 +912,18 @@ async fn table_page_exposes_foreign_keys() {
 async fn foreign_keys_distinguish_a_visible_user_type_named_uuid() {
     for_each_pg(|mut p, pw| async move {
         common::exec(&common::url(&p, &pw),
-            "CREATE DOMAIN fx.uuid AS text; CREATE TABLE fx.domain_key (id fx.uuid PRIMARY KEY, builtin pg_catalog.uuid);").await;
+            "CREATE DOMAIN fx.uuid AS text; CREATE TABLE fx.domain_key (id fx.uuid PRIMARY KEY, builtin pg_catalog.uuid);
+             INSERT INTO fx.domain_key VALUES ('match', '463dec8d-05fd-4bf4-b3c6-d77f304216a2'), ('other', NULL);").await;
         p.startup_sql = Some("SET search_path TO fx, pg_catalog".into());
         let d = driver(&p, &pw).await;
         let page = d.fetch_page(&page_req("fx", "domain_key", None, None, 0, 10)).await.unwrap();
         assert_eq!(page.columns[0].cast_type, "fx.uuid");
         assert_eq!(page.columns[1].cast_type, "pg_catalog.uuid");
+        let filter = "builtin = '463dec8d-05fd-4bf4-b3c6-d77f304216a2'";
+        let matched = d.fetch_page(&page_req("fx", "domain_key", Some(filter), None, 0, 10)).await.unwrap();
+        assert_eq!(matched.matches, Some(RowCount::Exact(1)));
+        assert_eq!(matched.rows.len(), 1);
+        assert_eq!(matched.rows[0][0].as_deref(), Some("match"));
         d.close().await;
     }).await;
 }
@@ -951,15 +957,15 @@ async fn overlapping_page_loads_stop_by_id_or_by_table() {
         let req = page_req("fx", "locked_keys", None, None, 0, 10);
         let mut holder = sqlx::PgConnection::connect(&url).await.unwrap();
         let mut watch = sqlx::PgConnection::connect(&url).await.unwrap();
-        let start = |id: &'static str| {
+        let start = |id: Option<&'static str>| {
             let (d, req) = (d.clone(), req.clone());
-            tokio::spawn(async move { d.fetch_page_scoped(&req, Some(id)).await })
+            tokio::spawn(async move { d.fetch_page_scoped(&req, id).await })
         };
         let mut seen_queries = std::collections::HashSet::new();
-        for scoped in [true, false] {
+        for (scoped, other_id) in [(true, Some("caller-b")), (true, None), (false, Some("caller-b")), (false, None)] {
             sqlx::raw_sql("BEGIN; LOCK TABLE fx.locked_keys IN ACCESS EXCLUSIVE MODE").execute(&mut holder).await.unwrap();
-            let first = start("caller-a");
-            let second = start("caller-b");
+            let first = start(Some("caller-a"));
+            let second = start(other_id);
             let deadline = Instant::now() + Duration::from_secs(5);
             loop {
                 let queries: Vec<String> = sqlx::query_scalar(
@@ -978,7 +984,7 @@ async fn overlapping_page_loads_stop_by_id_or_by_table() {
                 let other = TableRef { schema: "fx".into(), name: "users".into() };
                 assert_eq!(d.cancel_pages_scoped(&other, Some("caller-a")).await.unwrap(), 0);
                 assert_eq!(d.cancel_pages_scoped(&req.table, Some("old-id")).await.unwrap(), 0);
-                let duplicate = tokio::time::timeout(Duration::from_secs(2), start("caller-a")).await
+                let duplicate = tokio::time::timeout(Duration::from_secs(2), start(Some("caller-a"))).await
                     .expect("a duplicate load ID should be rejected before waiting on the table").unwrap();
                 assert!(duplicate.is_err());
                 assert_eq!(d.cancel_pages_scoped(&req.table, Some("caller-a")).await.unwrap(), 1);
@@ -988,7 +994,7 @@ async fn overlapping_page_loads_stop_by_id_or_by_table() {
             let first = tokio::time::timeout(Duration::from_secs(5), first).await.expect("Stop must end the locked query");
             assert!(first.unwrap().is_err());
             sqlx::raw_sql("ROLLBACK").execute(&mut holder).await.unwrap();
-            let second = second.await.unwrap();
+            let second = tokio::time::timeout(Duration::from_secs(5), second).await.expect("second fetch must settle").unwrap();
             assert_eq!(second.is_ok(), scoped, "scoped Stop should spare the other page");
         }
         assert!(d.fetch_page_scoped(&req, Some("retry")).await.is_ok());

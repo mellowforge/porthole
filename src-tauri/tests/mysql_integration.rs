@@ -820,3 +820,28 @@ async fn foreign_keys_mariadb_native_uuid_filters_on_the_fetched_text() {
         d.close().await;
     }).await;
 }
+
+#[tokio::test]
+async fn mixed_char_varchar_keys_can_lose_padding_when_followed() {
+    for_each_mysql(|p, pw| async move {
+        let d = mysql_driver(&p, &pw).await;
+        let collation = if d.server_version().await.unwrap().starts_with("MariaDB") { "utf8mb4_nopad_bin" } else { "utf8mb4_0900_bin" };
+        let ddl = format!("
+            CREATE TABLE fx.variable_parent (id VARCHAR(3) PRIMARY KEY) COLLATE {collation};
+            CREATE TABLE fx.fixed_child (fk CHAR(3), FOREIGN KEY (fk) REFERENCES fx.variable_parent(id)) COLLATE {collation};
+            INSERT INTO fx.variable_parent VALUES ('a  '); INSERT INTO fx.fixed_child VALUES ('a  ');
+            CREATE TABLE fx.fixed_parent (id CHAR(3) PRIMARY KEY) COLLATE {collation};
+            CREATE TABLE fx.variable_child (fk VARCHAR(3), FOREIGN KEY (fk) REFERENCES fx.fixed_parent(id)) COLLATE {collation};
+            INSERT INTO fx.fixed_parent VALUES ('b  '); INSERT INTO fx.variable_child VALUES ('b  ');");
+        mysql_exec_script(&common::mysql::mysql_profile_url(&p, &pw), &ddl).await;
+        for (child, parent, fetched) in [("fixed_child", "variable_parent", "a"), ("variable_child", "fixed_parent", "b  ")] {
+            let page = d.fetch_page(&page_req(child, None, None)).await.unwrap();
+            assert_eq!(page.rows[0][0].as_deref(), Some(fetched));
+            assert_eq!(page.foreign_keys[0].ref_table.name, parent);
+            let filter = format!("id = '{fetched}'");
+            let target = d.fetch_page(&page_req(parent, Some(&filter), None)).await.unwrap();
+            assert_eq!(target.matches, Some(RowCount::Exact(0)));
+        }
+        d.close().await;
+    }).await;
+}

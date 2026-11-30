@@ -179,12 +179,10 @@ export function TableView({ tab }: { tab: TableTab }) {
   }, [exportRequest, loaded, exportRunning, setExportRequest]);
 
   const lastReq = useRef<PageRequest | null>(null);
-  const running = useRef(new Map<string, { table: TableRef; cancellation?: Promise<void> }>());
+  const running = useRef(new Map<string, { table: TableRef; cancellation?: Promise<number> }>());
   const cancelRunning = useCallback(() => {
     const cancellations = Array.from(running.current, ([id, entry]) => {
-      entry.cancellation ??= api.cancelPage(entry.table, id).then((count) => {
-        if (count > 0) running.current.delete(id);
-      }).finally(() => { delete entry.cancellation; });
+      entry.cancellation ??= api.cancelPage(entry.table, id).finally(() => { delete entry.cancellation; });
       return entry.cancellation;
     });
     return Promise.all(cancellations);
@@ -204,8 +202,7 @@ export function TableView({ tab }: { tab: TableTab }) {
       lastReq.current = req;
       const loadKind = useApp.getState().active?.profile?.kind;
       if (loadKind && canStopPage(loadKind)) {
-        // A replaced load may still hold a server connection. A failure or an early zero
-        // stays eligible for Stop until its fetch settles.
+        // A matched registration can precede its running query. Retry Stop until the fetch settles.
         void cancelRunning().catch((e) => console.error("cancel_page failed", e));
         running.current.set(loadId, { table });
       }
@@ -254,8 +251,7 @@ export function TableView({ tab }: { tab: TableTab }) {
     };
   }, [loading, loadSequence]);
   const stoppable = loading && slow && !!kind && canStopPage(kind);
-  // Stop: the load's result is ignored and the server cancels its query; Retry loads it again.
-  // A cancel that fails says so: the query may still be running.
+  // Ignore the current result and ask the server to cancel this view's outstanding requests.
   const stop = () => {
     const id = ++seq.current;
     setLoading(false);
@@ -274,8 +270,9 @@ export function TableView({ tab }: { tab: TableTab }) {
     void load({ filter: initialView.current.filter, sort: initialView.current.sort, page: 0 });
     return () => {
       seq.current++;
+      void cancelRunning().catch((e) => console.error("cancel_page failed", e));
     };
-  }, [load]);
+  }, [load, cancelRunning]);
 
   // After a save, refetch the page the user is on, with its filter and sort.
   const updateAttempt = useApp((s) => s.updateAttempt);

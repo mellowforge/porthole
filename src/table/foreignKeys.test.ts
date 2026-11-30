@@ -31,6 +31,15 @@ describe("foreignKeyFilter", () => {
     expect(foreignKeyFilter("sqlite", any, any, "5", "t")).toBe("id = '5'");
   });
 
+  it("rejects fixed/variable MySQL text pairs whose stored padding can differ from the grid", () => {
+    const fixed = col("char", "char(3)");
+    const varying = col("varchar", "varchar(3)");
+    expect(foreignKeyFilter("mysql", fixed, varying, "a", "t")).toBeNull();
+    expect(foreignKeyFilter("mysql", varying, fixed, "b  ", "t")).toBeNull();
+    expect(foreignKeyFilter("mysql", fixed, fixed, "a", "t")).toBe("id = 'a'");
+    expect(foreignKeyFilter("mysql", varying, varying, "b  ", "t")).toBe("id = 'b  '");
+  });
+
   it("accepts a canonical PostgreSQL or MariaDB UUID", () => {
     const uuid = "463dec8d-05fd-4bf4-b3c6-d77f304216a2";
     expect(foreignKeyFilter("postgres", col("uuid"), col("uuid"), uuid)).toBe(`id = '${uuid}'`);

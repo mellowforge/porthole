@@ -1,8 +1,7 @@
 //! The schema browser's catalog reads, run on a worker's connection.
 //!
 //! Table and schema names are bound arguments of the table-valued pragma functions
-//! (`pragma_table_xinfo(?1, ?2)`, …), never SQL text. Only a schema's own `sqlite_master` needs its
-//! name in the text, as a quoted identifier.
+//! (`pragma_table_xinfo(?1, ?2)`, …). The schema-qualified catalog and direct PRAGMA quote their identifiers.
 
 use std::collections::BTreeMap;
 
@@ -85,9 +84,7 @@ struct XColumn {
 fn table_columns(c: &Connection, table: &TableRef) -> ReadResult<Vec<XColumn>> {
     let all = rows(
         c,
-        "SELECT name, type, \"notnull\", dflt_value, pk, hidden, \
-                type = 'ANY' COLLATE NOCASE AND EXISTS (SELECT 1 FROM pragma_table_list(?1) WHERE schema = ?2 AND strict) \
-         FROM pragma_table_xinfo(?1, ?2) ORDER BY cid",
+        "SELECT name, type, \"notnull\", dflt_value, pk, hidden FROM pragma_table_xinfo(?1, ?2) ORDER BY cid",
         params![table.name, table.schema],
         |r| {
             let declared: Option<String> = r.get(1)?;
@@ -100,8 +97,7 @@ fn table_columns(c: &Connection, table: &TableRef) -> ReadResult<Vec<XColumn>> {
                     info: ColumnInfo {
                         name: r.get(0)?,
                         data_type: declared.to_lowercase(),
-                        // STRICT ANY preserves the storage class, including numeric-looking text.
-                        cast_type: if r.get::<_, bool>(6)? { "blob" } else { affinity(&declared) }.into(),
+                        cast_type: affinity(&declared).into(),
                         full_type: declared,
                         nullable: r.get::<_, i64>(2)? == 0,
                         default: r.get(3)?,
@@ -114,7 +110,20 @@ fn table_columns(c: &Connection, table: &TableRef) -> ReadResult<Vec<XColumn>> {
             ))
         },
     )?;
-    Ok(all.into_iter().filter(|(hidden, _)| *hidden != 1).map(|(_, col)| col).collect())
+    let mut columns: Vec<_> = all.into_iter().filter(|(hidden, _)| *hidden != 1).map(|(_, col)| col).collect();
+    let mut any_columns = columns.iter_mut().filter(|col| col.info.data_type == "any").peekable();
+    if any_columns.peek().is_some() {
+        // A user table named pragma_table_list can shadow the table-valued function.
+        let pragma = format!(
+            "PRAGMA {}.table_list({})", SqliteDialect.quote_ident(&table.schema), SqliteDialect.quote_ident(&table.name),
+        );
+        if c.query_row(&pragma, [], |row| row.get::<_, bool>("strict"))? {
+            for col in any_columns {
+                col.info.cast_type = "blob".into(); // STRICT ANY preserves the storage class.
+            }
+        }
+    }
+    Ok(columns)
 }
 
 /// Primary-key column names in key order.

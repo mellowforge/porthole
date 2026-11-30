@@ -72,7 +72,8 @@ export const tableStructure = (table: TableRef): Promise<TableStructure> =>
 export const fetchPage = (req: PageRequest, loadId?: string): Promise<TablePage> =>
   invoke("fetch_page", loadId === undefined ? { req } : { req, loadId });
 
-/** Stops the requested page load, or every load of the table when the caller omits its ID. */
+/** Attempts to cancel registered page queries and returns the number of matching registrations.
+ * Omitting the ID matches all registrations for the table. */
 export const cancelPage = (table: TableRef, loadId?: string): Promise<number> =>
   invoke("cancel_page", loadId === undefined ? { table } : { table, loadId });
 
