@@ -12,7 +12,7 @@ vi.mock("../api/tauri", () => ({
 }));
 
 import * as api from "../api/tauri";
-import { useApp } from "../state/store";
+import { useApp, workspaceBusy } from "../state/store";
 import { ConnectionForm, newProfile } from "./ConnectionForm";
 
 const sqlite: ConnectionProfile = {
@@ -70,6 +70,18 @@ describe("ConnectionForm with SQLite", () => {
     expect(screen.getByRole("radiogroup", { name: "Environment" })).toBeTruthy();
     expect(screen.getByLabelText("Read-only")).toBeTruthy();
     expect(screen.getByLabelText("Startup SQL")).toBeTruthy();
+  });
+
+  it("keeps a pending file picker visible to restart coordination", async () => {
+    let done!: (path: string) => void;
+    vi.mocked(api.pickDatabaseFile).mockImplementationOnce(() => new Promise(resolve => { done = resolve; }));
+    mount(sqlite);
+    await userEvent.click(screen.getByRole("button", { name: "Choose…" }));
+    const busy = workspaceBusy();
+    done("/tmp/chosen.sqlite");
+    await waitFor(() => expect(fileInput().value).toBe("/tmp/chosen.sqlite"));
+    expect(busy).toBe(true);
+    expect(workspaceBusy()).toBe(false);
   });
 
   it("Choose… fills the path from pickDatabaseFile; a dismissed dialog keeps it", async () => {

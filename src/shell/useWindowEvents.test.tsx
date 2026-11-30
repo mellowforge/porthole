@@ -1,10 +1,13 @@
-import { act, render, screen, waitFor } from "@testing-library/react";
+import { act, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 
 vi.mock("../api/tauri", () => ({
   endTransaction: vi.fn(async () => "idle"),
   closeQuerySession: vi.fn(async () => undefined),
+  updateWindowIdle: vi.fn(async () => true),
+  updateReply: vi.fn(async () => true),
+  saveUpdateTabs: vi.fn(async () => "committed"),
   saveTabState: vi.fn(async () => undefined),
   quitContinue: vi.fn(async () => undefined),
   reportQuitPrompt: vi.fn(async () => undefined),
@@ -46,8 +49,8 @@ import { LeaveGuard } from "./LeaveGuard";
 import { useWindowEvents } from "./useWindowEvents";
 
 function Harness() {
-  useWindowEvents();
-  return <LeaveGuard />;
+  const { cancelUpdate } = useWindowEvents();
+  return <><button onClick={cancelUpdate}>Stop update</button><LeaveGuard /></>;
 }
 const qtab = (txStatus: QueryTab["txStatus"]): QueryTab => ({
   kind: "query", id: "q1", title: "Query 1", sql: "", savedQueryId: null, savedSql: null, params: {}, schema: null, database: null,
@@ -65,7 +68,7 @@ beforeEach(() => {
   destroy.mockResolvedValue(undefined);
   setTitle.mockResolvedValue(undefined);
   (window as unknown as Record<string, unknown>).__TAURI_INTERNALS__ = {};
-  useApp.setState({ screen: "connections", active: null, tabs: [], activeTabId: null, leave: null, leaveError: null });
+  useApp.setState({ screen: "connections", active: null, tabs: [], activeTabId: null, leave: null, leaveError: null, updateAttempt: null });
 });
 
 const ready = async () => {
@@ -87,6 +90,25 @@ describe("quit-requested", () => {
     await waitFor(() => expect(api.quitContinue).toHaveBeenCalledTimes(1));
     expect(api.quitCancel).not.toHaveBeenCalled();
     expect(vi.mocked(api.saveTabState).mock.invocationCallOrder[0]).toBeLessThan(vi.mocked(api.quitContinue).mock.invocationCallOrder[0]);
+  });
+
+  it("retains a promoted window’s unsaved draft on Quit and window close", async () => {
+    useApp.setState({ screen: "workspace", active: info, tabs: [{ ...qtab("idle"), sql: "promoted draft" }] });
+    vi.mocked(api.saveTabState).mockResolvedValueOnce("notOwner").mockResolvedValue("conflict");
+    const { flushTabState } = await import("../state/persist");
+    await ready();
+    await act(async () => { await flushTabState(); });
+    expect(api.reportQuitPrompt).toHaveBeenLastCalledWith(true);
+    await act(async () => webviewHandlers["quit-requested"]());
+    expect(api.quitCancel).toHaveBeenCalled();
+    expect(api.quitContinue).not.toHaveBeenCalled();
+    await act(async () => closeHandlers[0]({ preventDefault: vi.fn() }));
+    expect(destroy).not.toHaveBeenCalled();
+    expect(useApp.getState().tabsNotice).toMatch(/save your drafts/i);
+    vi.mocked(api.saveTabState).mockResolvedValue(undefined);
+    act(() => useApp.setState({ tabs: [] }));
+    await act(async () => closeHandlers[0]({ preventDefault: vi.fn() }));
+    expect(destroy).toHaveBeenCalled();
   });
 
   it("quit cancel tells Rust", async () => {
@@ -229,5 +251,152 @@ describe("quit prompt report", () => {
     await act(async () => useApp.setState({ activeTabId: "q1" }));
     expect(vi.mocked(api.reportQuitPrompt).mock.calls.length).toBe(failed + 1);
     expect(api.reportQuitPrompt).toHaveBeenLastCalledWith(true);
+  });
+});
+
+describe("verified update approval", () => {
+  const event = (attempt: number, action: "begin" | "prepare" | "end") =>
+    act(() => (webviewHandlers["update-restart"] as unknown as (e: { payload: unknown }) => void)({ payload: { attempt, action } }));
+
+  it("keeps the transaction interactive after failed rollback and thaws only for the matching attempt", async () => {
+    withOpenTx();
+    useApp.setState({ active: info });
+    await ready();
+    expect(webviewHandlers["update-restart"]).toBeDefined();
+    event(4, "begin");
+    await screen.findByRole("button", { name: "Roll back" });
+    expect(api.updateReply).toHaveBeenCalledWith(4, { kind: "received" });
+    vi.mocked(api.endTransaction).mockRejectedValueOnce(new Error("transaction still open"));
+    await userEvent.click(screen.getByRole("button", { name: "Roll back" }));
+    expect((await screen.findByRole("alert")).textContent).toContain("transaction still open");
+    expect(api.updateReply).not.toHaveBeenCalledWith(4, { kind: "approved" });
+    await userEvent.click(screen.getByRole("button", { name: "Roll back" }));
+    await waitFor(() => expect(api.updateReply).toHaveBeenCalledWith(4, { kind: "approved" }));
+    expect(api.saveUpdateTabs).toHaveBeenCalledTimes(1);
+    event(3, "end");
+    expect(useApp.getState().updateAttempt).toBe(4);
+    event(4, "end");
+    expect(useApp.getState().updateAttempt).toBeNull();
+  });
+
+  it("revokes a confirmed snapshot if a late callback changes a draft while another window is deciding", async () => {
+    useApp.setState({ screen: "workspace", active: info, tabs: [qtab("idle")] });
+    await ready();
+    event(7, "begin");
+    await waitFor(() => expect(api.updateReply).toHaveBeenCalledWith(7, { kind: "approved" }));
+    act(() => useApp.getState().updateQueryTab("q1", { sql: "late edit" }));
+    await waitFor(() => expect(api.updateReply).toHaveBeenCalledWith(7, { kind: "blocked", message: expect.stringMatching(/changed/i) }));
+    event(7, "end");
+  });
+
+  it("latches a cancel before receipt and never confirms a later prepare", async () => {
+    let received!: (value: boolean) => void;
+    vi.mocked(api.updateReply).mockImplementationOnce(() => new Promise(resolve => { received = resolve; }));
+    await ready();
+    event(11, "begin");
+    fireEvent.click(screen.getByText("Stop update"));
+    expect(api.updateReply).toHaveBeenCalledWith(11, { kind: "cancelled" });
+    await act(async () => received(true));
+    event(11, "prepare");
+    expect(api.updateReply).not.toHaveBeenCalledWith(11, { kind: "approved" });
+    expect(api.updateReply).not.toHaveBeenCalledWith(11, { kind: "ready" });
+    event(11, "end");
+  });
+
+  it.each(["idle", "save"] as const)("times out an unresponsive %s check and ignores its late completion", async (phase) => {
+    useApp.setState({ screen: "workspace", active: info, tabs: [qtab("idle")] });
+    let finish!: () => void;
+    if (phase === "idle") vi.mocked(api.updateWindowIdle).mockImplementationOnce(() => new Promise(r => { finish = () => r(true); }));
+    else vi.mocked(api.saveUpdateTabs).mockImplementationOnce(() => new Promise(r => { finish = () => r("committed"); }));
+    await ready();
+    vi.useFakeTimers();
+    try {
+      event(15, "begin");
+      await act(async () => vi.advanceTimersByTimeAsync(0));
+      expect(api.updateReply).not.toHaveBeenCalledWith(15, { kind: "approved" });
+      await act(async () => vi.advanceTimersByTimeAsync(30_001));
+      expect(api.updateReply).toHaveBeenCalledWith(15, { kind: "blocked", message: expect.any(String) });
+    } finally {
+      await act(async () => finish());
+      event(15, "end");
+      vi.useRealTimers();
+    }
+    expect(api.updateReply).not.toHaveBeenCalledWith(15, { kind: "approved" });
+  });
+
+  it("thaws after the receipt and end event are both lost", async () => {
+    await ready();
+    vi.useFakeTimers();
+    vi.mocked(api.updateReply).mockImplementation(() => new Promise(() => {}));
+    try {
+      event(16, "begin");
+      await act(async () => vi.advanceTimersByTimeAsync(56_000));
+      expect(useApp.getState().updateAttempt).toBeNull();
+      expect(api.updateReply).not.toHaveBeenCalledWith(16, { kind: "approved" });
+    } finally {
+      event(16, "end");
+      vi.mocked(api.updateReply).mockResolvedValue(true);
+      vi.useRealTimers();
+    }
+  });
+
+  it("keeps a rejected cancellation latched while native work is busy and retries", async () => {
+    vi.mocked(api.updateWindowIdle).mockResolvedValueOnce(false);
+    await ready();
+    vi.useFakeTimers();
+    try {
+      event(17, "begin");
+      await act(async () => vi.advanceTimersByTimeAsync(0));
+      vi.mocked(api.updateReply).mockRejectedValueOnce(new Error("lost cancellation"));
+      fireEvent.click(screen.getByText("Stop update"));
+      await act(async () => vi.advanceTimersByTimeAsync(1_100));
+      expect(vi.mocked(api.updateReply).mock.calls.filter(([id, r]) => id === 17 && r.kind === "cancelled")).toHaveLength(2);
+      expect(api.saveUpdateTabs).not.toHaveBeenCalled();
+      expect(api.updateReply).not.toHaveBeenCalledWith(17, { kind: "approved" });
+    } finally {
+      event(17, "end");
+      vi.useRealTimers();
+    }
+  });
+
+  it("blocks on a failed strict write", async () => {
+    useApp.setState({ screen: "workspace", active: info, tabs: [qtab("idle")] });
+    vi.mocked(api.saveUpdateTabs).mockRejectedValueOnce(new Error("disk full"));
+    await ready();
+    event(20, "begin");
+    await waitFor(() => expect(api.updateReply).toHaveBeenCalledWith(20, { kind: "blocked", message: "disk full" }));
+    expect(api.updateReply).not.toHaveBeenCalledWith(20, { kind: "approved" });
+    event(20, "end");
+  });
+
+  it("seals after the strict write and refuses a subsequent cancel", async () => {
+    useApp.setState({ screen: "workspace", active: info, tabs: [qtab("idle")] });
+    let saved!: () => void;
+    vi.mocked(api.saveUpdateTabs).mockImplementationOnce(() => new Promise(r => { saved = () => r("committed"); }));
+    await ready();
+    event(22, "begin");
+    await waitFor(() => expect(api.saveUpdateTabs).toHaveBeenCalled());
+    expect(api.updateReply).not.toHaveBeenCalledWith(22, { kind: "approved" });
+    await act(async () => saved());
+    expect(api.updateReply).toHaveBeenCalledWith(22, { kind: "approved" });
+    event(22, "prepare");
+    expect(api.updateReply).toHaveBeenCalledWith(22, { kind: "ready" });
+    fireEvent.click(screen.getByText("Stop update"));
+    expect(api.updateReply).not.toHaveBeenCalledWith(22, { kind: "cancelled" });
+    event(22, "end");
+  });
+
+  it("waits for a running query before saving and approving", async () => {
+    const tab = qtab("idle");
+    tab.run.status = "running";
+    useApp.setState({ screen: "workspace", active: info, tabs: [tab] });
+    await ready();
+    expect(webviewHandlers["update-restart"]).toBeDefined();
+    event(9, "begin");
+    await waitFor(() => expect(api.updateReply).toHaveBeenCalledWith(9, { kind: "received" }));
+    expect(api.saveUpdateTabs).not.toHaveBeenCalled();
+    act(() => useApp.setState({ tabs: [qtab("idle")] }));
+    await waitFor(() => expect(api.updateReply).toHaveBeenCalledWith(9, { kind: "approved" }));
+    event(9, "end");
   });
 });

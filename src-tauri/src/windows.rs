@@ -54,7 +54,7 @@ pub enum Step {
 }
 
 /// The windows still to ask during a quit; the head is the one asking now.
-/// `None` when no quit is running.
+/// `None` when idle. An empty queue holds an accepted quit through cleanup and exit.
 #[derive(Default)]
 pub struct QuitSequence {
     inner: Mutex<Option<VecDeque<String>>>,
@@ -63,6 +63,15 @@ pub struct QuitSequence {
 impl QuitSequence {
     fn lock(&self) -> MutexGuard<'_, Option<VecDeque<String>>> {
         self.inner.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    #[cfg(target_os = "macos")]
+    pub(crate) fn in_progress(&self) -> bool {
+        self.lock().is_some()
+    }
+
+    pub(crate) fn mark_exiting(&self) {
+        *self.lock() = Some(VecDeque::new());
     }
 
     /// The window being asked now, if a quit is running.
@@ -107,7 +116,10 @@ impl QuitSequence {
 
     /// A window cancelled: the quit stops and every window stays.
     pub fn cancel(&self) {
-        *self.lock() = None;
+        let mut inner = self.lock();
+        if inner.as_ref().is_some_and(|q| !q.is_empty()) {
+            *inner = None;
+        }
     }
 
     /// A window went away. If it was being asked, the next one is; if it was waiting,
@@ -127,8 +139,7 @@ impl QuitSequence {
         }
     }
 
-    /// Pops the head and returns the next window to ask, or `Exit` (clearing the
-    /// sequence) when none is left.
+    /// Pops the head, leaving an accepted exit recorded when the queue empties.
     fn pop_head(inner: &mut Option<VecDeque<String>>) -> Step {
         let Some(queue) = inner.as_mut() else {
             return Step::Ignore;
@@ -136,10 +147,7 @@ impl QuitSequence {
         queue.pop_front();
         match queue.front() {
             Some(next) => Step::Ask(next.clone()),
-            None => {
-                *inner = None;
-                Step::Exit
-            }
+            None => Step::Exit,
         }
     }
 }
@@ -197,6 +205,7 @@ pub fn act(app: &AppHandle, step: Step) {
 
 /// Quits. Running exports are cancelled first and get a moment to remove their `.part` files.
 fn exit(app: &AppHandle) {
+    app.state::<QuitSequence>().mark_exiting();
     if app.state::<ExportJobs>().cancel_all() == 0 {
         return app.exit(0);
     }
@@ -209,16 +218,24 @@ fn exit(app: &AppHandle) {
     });
 }
 
+pub(crate) fn ordered_windows(app: &AppHandle) -> Vec<String> {
+    let windows = app.webview_windows();
+    let focused = windows.values().find(|w| w.is_focused().unwrap_or(false)).map(|w| w.label().to_string());
+    quit_order(focused.as_deref(), windows.into_keys().collect())
+}
+
 /// The menu's Quit: asks the focused window first, then the others in label order.
 /// With no window there is nothing to ask, so it quits. Quit during a quit asks the
 /// window being asked again.
 pub fn start_quit(app: &AppHandle) {
-    let windows = app.webview_windows();
-    if windows.is_empty() {
+    #[cfg(target_os = "macos")]
+    if crate::restart::pending(app) {
+        return;
+    }
+    let order = ordered_windows(app);
+    if order.is_empty() {
         return exit(app);
     }
-    let focused = windows.values().find(|w| w.is_focused().unwrap_or(false)).map(|w| w.label().to_string());
-    let order = quit_order(focused.as_deref(), windows.into_keys().collect());
     if let Some(label) = app.state::<QuitSequence>().request(order) {
         act(app, Step::Ask(label));
     }
@@ -284,11 +301,19 @@ fn logical_position(window: &tauri::WebviewWindow) -> Option<(f64, f64)> {
     read().map_err(|e| eprintln!("could not read the position of {}: {e}", window.label())).ok()
 }
 
+/// Serializes window creation with the updater’s window snapshot.
+pub(crate) fn opening() -> MutexGuard<'static, ()> {
+    static OPENING: Mutex<()> = Mutex::new(());
+    OPENING.lock().unwrap_or_else(|e| e.into_inner())
+}
+
 /// Opens a new window like `main`, on the Connections screen.
 pub fn open(app: &AppHandle) -> AppResult<()> {
-    // Two opens at once must not pick the same label.
-    static OPENING: Mutex<()> = Mutex::new(());
-    let _guard = OPENING.lock().unwrap_or_else(|e| e.into_inner());
+    let _guard = opening();
+    #[cfg(target_os = "macos")]
+    if crate::restart::pending(app) {
+        return Err(AppError::Query("Porthole is preparing to restart.".into()));
+    }
 
     let mut config = app
         .config()
@@ -421,9 +446,9 @@ mod tests {
         assert_eq!(q.advance("b"), Step::Ignore);
         assert_eq!(q.advance("a"), Step::Ask("b".into()));
         assert_eq!(q.advance("b"), Step::Exit);
-        // Finished: nothing is running any more.
+        // Every window agreed: remain committed to exit through export cleanup.
         assert_eq!(q.advance("b"), Step::Ignore);
-        assert_eq!(q.begin(labels(&["a"])), Some("a".to_string()));
+        assert_eq!(q.begin(labels(&["a"])), None);
     }
 
     #[test]
@@ -455,12 +480,14 @@ mod tests {
         assert_eq!(q.window_gone("b"), Step::Exit);
         assert_eq!(q.window_gone("b"), Step::Ignore);
 
+        let q = QuitSequence::default();
         // A later window goes away: it is skipped.
         q.begin(labels(&["a", "b", "c"]));
         assert_eq!(q.window_gone("b"), Step::Ignore);
         assert_eq!(q.advance("a"), Step::Ask("c".into()));
         assert_eq!(q.advance("c"), Step::Exit);
 
+        let q = QuitSequence::default();
         // An unknown window changes nothing.
         q.begin(labels(&["a", "b"]));
         assert_eq!(q.window_gone("zzz"), Step::Ignore);
@@ -477,10 +504,10 @@ mod tests {
         assert_eq!(q.advance("a"), Step::Ask("b".into()));
         assert_eq!(q.request(labels(&["a", "b"])), Some("b".to_string()));
         assert_eq!(q.advance("b"), Step::Exit);
-        // Finished: the next ⌘Q starts over with the new order.
-        assert_eq!(q.request(labels(&["b", "a"])), Some("b".to_string()));
+        // A late cancellation or repeated Quit cannot reopen an accepted exit.
+        assert_eq!(q.request(labels(&["b", "a"])), None);
         q.cancel();
-        assert_eq!(q.request(labels(&["a"])), Some("a".to_string()));
+        assert_eq!(q.request(labels(&["a"])), None);
     }
 
     #[test]

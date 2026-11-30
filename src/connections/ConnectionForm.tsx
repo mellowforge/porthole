@@ -1,10 +1,12 @@
 import { isMac } from "../platform";
-import { useRef, useState } from "react";
+import { useLayoutEffect, useRef, useState } from "react";
+import { flushSync } from "react-dom";
+import isEqual from "lodash/isEqual";
 import * as api from "../api/tauri";
 import type { ConnectionProfile, DbKind, Environment, NetworkProfile, ProfileBase, SshAttempt, SslMode } from "../api/types";
 import { Button } from "../components/Button";
 import { useShortcuts } from "../hooks/useShortcuts";
-import { useApp } from "../state/store";
+import { trackWorkspaceWork, useApp } from "../state/store";
 import { capabilities } from "./profile";
 import { sshChallenge, SshPrompt, SshSettings } from "./SshSettings";
 
@@ -103,6 +105,7 @@ export function ConnectionForm({ initial, onSaved, onDeleted }: Props) {
   const connectTo = useApp((s) => s.connectTo);
   const activeId = useApp((s) => s.active?.profile?.id);
   const [p, setP] = useState(initial);
+  const [savedDraft, setSavedDraft] = useState<{ profile: ConnectionProfile; password?: string }>({ profile: initial });
   const [savedSsh, setSavedSsh] = useState(initial.transport === "network" ? initial.ssh : undefined);
   const [password, setPassword] = useState("");
   const [passwordTouched, setPasswordTouched] = useState(false);
@@ -165,7 +168,7 @@ export function ConnectionForm({ initial, onSaved, onDeleted }: Props) {
     setBusy(true);
     setStatus(null);
     try {
-      setStatus((await fn()) ?? null);
+      setStatus((await trackWorkspaceWork(fn)) ?? null);
     } catch (e) {
       setStatus({ kind: "error", text: errorMessage(e) });
     } finally {
@@ -198,10 +201,20 @@ export function ConnectionForm({ initial, onSaved, onDeleted }: Props) {
   const network = p.transport === "network";
   const supportsSsh = network && (p.kind === "postgres" || p.kind === "mysql");
   const savePassword = network && passwordTouched ? password : undefined;
+  // An explicitly cleared credential on an existing profile is a pending Keychain deletion.
+  // Only the boolean leaves this component. New empty forms have no stored password to delete.
+  const credentialDraft = isSaved || password ? savePassword : undefined;
+  const dirty = prompt !== null || !isEqual(p, savedDraft.profile) || credentialDraft !== savedDraft.password;
+  useLayoutEffect(() => {
+    useApp.setState({ connectionFormDirty: dirty });
+    return () => useApp.setState({ connectionFormDirty: false });
+  }, [dirty]);
   const testPassword = network && (!isSaved || passwordTouched) ? password : undefined;
 
   const save = async () => {
     const result = await api.saveConnection(p, savePassword);
+    // Record the submitted values. Edits made while the save awaited Keychain remain dirty.
+    setSavedDraft({ profile: { ...p, id: result.id }, password: savePassword });
     setP((cur) => ({ ...cur, id: result.id }));
     setSavedSsh(result.transport === "network" ? result.ssh : undefined);
     await onSaved(result);
@@ -235,14 +248,11 @@ export function ConnectionForm({ initial, onSaved, onDeleted }: Props) {
 
   useShortcuts({ "mod+enter": () => void (confirmingDelete || prompt || busy || invalid || p.transport === "uri" || connect()) });
 
-  const choose = async () => {
-    try {
-      const path = await api.pickDatabaseFile();
-      if (path !== null) setFile(path);
-    } catch (e) {
-      setStatus({ kind: "error", text: errorMessage(e) });
-    }
-  };
+  const choose = () => run(async () => {
+    const path = await api.pickDatabaseFile();
+    // Publish the form’s dirty state before the tracked picker operation becomes idle.
+    if (path !== null) flushSync(() => setFile(path));
+  }, false);
 
   // URI connections can't be edited until their form exists.
   if (p.transport === "uri") {

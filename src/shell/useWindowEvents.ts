@@ -1,7 +1,8 @@
+import { restartListener, type RestartEvent } from "./updateRestart";
 import { listen } from "@tauri-apps/api/event";
 import { getCurrentWebviewWindow } from "@tauri-apps/api/webviewWindow";
 import { getCurrentWindow } from "@tauri-apps/api/window";
-import { useEffect } from "react";
+import { useEffect, useRef, useState } from "react";
 import * as api from "../api/tauri";
 import { schemaIsDatabase, targetName } from "../connections/profile";
 import { flushTabState, onTabStatePendingChange, tabStatePending } from "../state/persist";
@@ -34,6 +35,8 @@ export const windowTitle = (active: ReturnType<typeof useApp.getState>["active"]
  * and saved-query changes made in other windows, and the window title. Mount once, in `App`.
  */
 export function useWindowEvents() {
+  const coordinator = useRef<ReturnType<typeof restartListener> | null>(null);
+  const [download, setDownload] = useState("");
   useEffect(() => {
     // Not available in a plain browser (`?mock`) or in tests.
     if (!("__TAURI_INTERNALS__" in window)) return;
@@ -47,20 +50,28 @@ export function useWindowEvents() {
       .listen<string>("open-window-failed", ({ payload }) => useApp.getState().setNotice(newWindowFailed(String(payload))))
       .then(keep, fail("listen open-window-failed"));
 
+    const restart = restartListener();
+    coordinator.current = restart;
+    getCurrentWebviewWindow()
+      .listen<RestartEvent>("update-restart", ({ payload }) => { if (!disposed) restart.handle(payload); })
+      .then(keep, fail("listen update-restart"));
+
     const proceed = () =>
       void flushTabState()
-        .then(() => api.quitContinue())
+        .then(canLeave => canLeave ? api.quitContinue() : cancelQuit())
         .catch(fail("quit_continue"));
     getCurrentWebviewWindow()
       .listen("quit-requested", () => {
         const { screen, tabs, leave, requestLeave } = useApp.getState();
         // Asked again (⌘Q during the quit) while this window's quit prompt is up: it already asks.
         // Replacing it would cancel the quit.
-        if (leave?.reason === "quit") return;
+        if (leave?.reason === "quit" || useApp.getState().updateAttempt !== null) return;
         if (screen !== "workspace") proceed();
         else requestLeave("quit", leaveTabIds(tabs), proceed, cancelQuit);
       })
       .then(keep, fail("listen quit-requested"));
+
+    listen<string>("update-download", ({ payload }) => setDownload(payload)).then(keep, fail("listen update-download"));
 
     listen("connections-changed", () => {
       useApp.getState().loadConnections().catch(fail("loadConnections"));
@@ -98,9 +109,12 @@ export function useWindowEvents() {
 
     return () => {
       disposed = true;
+      coordinator.current = null;
+      restart.dispose();
       unlisten.forEach((u) => u());
       unsubscribe();
       offPending();
     };
   }, []);
+  return { download, cancelUpdate: () => coordinator.current?.cancel() };
 }

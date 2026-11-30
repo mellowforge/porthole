@@ -93,9 +93,10 @@ export const listHistory = (limit: number): Promise<HistoryEntry[]> => invoke("l
 
 export const loadTabState = (): Promise<string | null> => invoke("load_tab_state");
 
-export const saveTabState = (json: string): Promise<void> => invoke("save_tab_state", { json });
+export type TabSaveResult = "committed" | "unchanged" | "notOwner" | "preserved" | "conflict" | "stale";
+export const saveTabState = (json: string, options?: { scope?: { connectionId: string; validUntil: number }; discard?: true }): Promise<TabSaveResult | void> => invoke("save_tab_state", { json, ...options });
 
-/** This window left the workspace: another window on the same connection saves the tabs from now on. */
+/** Releases this workspace’s claim on the connection’s saved tabs. */
 export const releaseTabState = (): Promise<void> => invoke("release_tab_state");
 
 export const runQuery = (
@@ -209,3 +210,15 @@ export const quitContinue = (): Promise<void> => invoke("quit_continue");
 export const reportQuitPrompt = (asks: boolean): Promise<void> => invoke("report_quit_prompt", { asks });
 /** The user cancelled (or turned to something else): the quit sequence ends. */
 export const quitCancel = (): Promise<void> => invoke("quit_cancel");
+
+export type RestartReply =
+  | { kind: "received" | "approved" | "ready" | "cancelled" | "heartbeat" }
+  | { kind: "blocked"; message: string };
+
+export const updateReply = (attempt: number, reply: RestartReply): Promise<boolean> =>
+  invoke("update_reply", { attempt, reply });
+
+export const saveUpdateTabs = (attempt: number, connectionId: string, json: string): Promise<TabSaveResult> =>
+  invoke("save_update_tabs", { attempt, connectionId, json });
+
+export const updateWindowIdle = (attempt: number): Promise<boolean> => invoke("update_window_idle", { attempt });

@@ -1,9 +1,9 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
-vi.mock("../api/tauri", () => ({ saveTabState: vi.fn(), loadTabState: vi.fn(), applyChanges: vi.fn() }));
+vi.mock("../api/tauri", () => ({ saveTabState: vi.fn(), saveUpdateTabs: vi.fn(), loadTabState: vi.fn(), applyChanges: vi.fn() }));
 
 import * as api from "../api/tauri";
-import { discardStoredTabs, flushTabState, onTabStatePendingChange, restoreTabs, RESTORE_NOTE, serializeTabs, startTabPersistence, tabStatePending, tabsNotSaved } from "./persist";
+import { discardStoredTabs, flushTabState, flushUpdateTabs, onTabStatePendingChange, restoreTabs, RESTORE_NOTE, serializeTabs, startTabPersistence, tabStatePending, tabsNotSaved } from "./persist";
 import { addInsert, emptyPending, setCell, setInsertCell, toggleDelete } from "../table/pending";
 import type { RowTypes } from "../table/pending";
 import { useApp } from "./store";
@@ -114,9 +114,11 @@ describe("persist", () => {
     useApp.setState({ screen: "workspace", tabs: [dirty], activeTabId: table.id });
     await vi.advanceTimersByTimeAsync(1000);
 
+    // Drain IPC callbacks without advancing the debounce after each save below.
     // A definite failure: nothing was saved, so the changes come back unmarked.
     vi.mocked(api.applyChanges).mockRejectedValueOnce({ kind: "query", message: "duplicate key" });
     expect(await useApp.getState().saveTableChanges(table.id)).toBe(false);
+    await vi.advanceTimersByTimeAsync(0);
     expect(last()).toMatchObject({ pending: p });
     expect(last()).not.toHaveProperty("uncertainSave");
     const restored = restoreTabs(JSON.stringify({ v: 1, activeTabId: table.id, tabs: [last()] }), new Set());
@@ -125,6 +127,7 @@ describe("persist", () => {
     // The commit's outcome is unknown: they come back marked, so saving again asks first.
     vi.mocked(api.applyChanges).mockRejectedValueOnce({ kind: "uncertain", message: "connection lost during COMMIT" });
     expect(await useApp.getState().saveTableChanges(table.id)).toBe(false);
+    await vi.advanceTimersByTimeAsync(0);
     expect(last()).toMatchObject({ pending: p, uncertainSave: true });
 
     // A partial save whose next write got no answer (`uncertain: true`): marked too.
@@ -133,6 +136,7 @@ describe("persist", () => {
     expect(last()).not.toHaveProperty("uncertainSave");
     vi.mocked(api.applyChanges).mockRejectedValueOnce({ kind: "partlySaved", message: "Saved 0 of 1 changes", applied: 0, uncertain: true });
     expect(await useApp.getState().saveTableChanges(table.id)).toBe(false);
+    await vi.advanceTimersByTimeAsync(0);
     expect(last()).toMatchObject({ pending: p, uncertainSave: true });
     stop();
   });
@@ -234,7 +238,7 @@ describe("persist", () => {
     useApp.setState({ screen: "workspace", tabsSaveBlocked: true, tabsNotice: "broken", tabs: [q()], activeTabId: "q:1" });
     await discardStoredTabs();
     expect(api.saveTabState).toHaveBeenCalledTimes(1);
-    expect(api.saveTabState).toHaveBeenCalledWith(JSON.stringify(serializeTabs([q()], "q:1")));
+    expect(api.saveTabState).toHaveBeenCalledWith(JSON.stringify(serializeTabs([q()], "q:1")), { discard: true, scope: expect.objectContaining({ validUntil: expect.any(Number) }) });
     expect(useApp.getState().tabsSaveBlocked).toBe(false);
     expect(useApp.getState().tabsNotice).toBeNull();
     useApp.setState({ tabs: [q({ sql: "select 2" })] });
@@ -348,7 +352,7 @@ describe("persist", () => {
     vi.spyOn(console, "error").mockImplementation(() => {});
     vi.mocked(api.saveTabState).mockRejectedValue(new Error("disk"));
     useApp.setState({ screen: "workspace", tabs: [q()], activeTabId: "q:1" });
-    await expect(flushTabState()).resolves.toBeUndefined();
+    await expect(flushTabState()).resolves.toBe(true);
   });
 });
 
@@ -364,5 +368,139 @@ describe("query tab database", () => {
   it("a stored tab without the field restores with null", () => {
     const json = JSON.stringify({ v: 1, activeTabId: "q1", tabs: [base] });
     expect((restoreTabs(json, null).tabs[0] as QueryTab).database).toBeNull();
+  });
+});
+
+describe("final update snapshot", () => {
+  const workspace = () => useApp.setState({ screen: "workspace", active: { profile: { id: "c1" } } as never, tabs: [q()] });
+
+  it.each(["failed", "cancelled"] as const)("recovers a debounced draft after a %s strict save", async outcome => {
+    vi.useFakeTimers();
+    const stop = startTabPersistence();
+    try {
+      workspace();
+      useApp.setState({ updateAttempt: 41, tabs: [q({ sql: "pending draft" })] });
+      vi.mocked(api.saveUpdateTabs).mockRejectedValueOnce(new Error("strict failed"));
+      await flushUpdateTabs(41, () => outcome !== "cancelled").catch(() => {});
+      expect(tabStatePending()).toBe(true);
+      expect(api.saveTabState).not.toHaveBeenCalled();
+      const pendingAtThaw: boolean[] = [];
+      const off = onTabStatePendingChange(() => pendingAtThaw.push(tabStatePending()));
+      useApp.setState({ updateAttempt: null });
+      let written!: () => void;
+      vi.mocked(api.saveTabState).mockImplementationOnce(() => new Promise<void>(r => { written = r; }));
+      await vi.advanceTimersByTimeAsync(600);
+      expect(api.saveTabState).toHaveBeenCalledTimes(1);
+      expect(vi.mocked(api.saveTabState).mock.calls[0][0]).toContain("pending draft");
+      expect(pendingAtThaw).not.toContain(false);
+      off();
+      written();
+      await vi.advanceTimersByTimeAsync(0);
+      expect(tabStatePending()).toBe(false);
+    } finally {
+      stop();
+      vi.useRealTimers();
+    }
+  });
+
+  it("keeps an abandoned update draft pending if its first ordinary retry fails", async () => {
+    vi.useFakeTimers();
+    const stop = startTabPersistence();
+    try {
+      workspace();
+      useApp.setState({ updateAttempt: 41, tabs: [q({ sql: "still pending" })] });
+      vi.mocked(api.saveUpdateTabs).mockRejectedValueOnce(new Error("strict failed"));
+      await expect(flushUpdateTabs(41)).rejects.toThrow("strict failed");
+      vi.mocked(api.saveTabState).mockRejectedValueOnce(new Error("disk full")).mockRejectedValueOnce(new Error("disk full"));
+      useApp.setState({ updateAttempt: null });
+      await vi.advanceTimersByTimeAsync(600);
+      expect(tabStatePending()).toBe(true);
+      await expect(flushTabState()).resolves.toBe(false);
+      expect(tabStatePending()).toBe(true);
+      await expect(flushTabState()).resolves.toBe(true);
+      expect(tabStatePending()).toBe(false);
+    } finally {
+      stop();
+      vi.useRealTimers();
+    }
+  });
+
+  it.each(["ordinary", "discard"] as const)("allows a newer save after a lost %s response", async kind => {
+    vi.useFakeTimers();
+    workspace();
+    let late!: () => void;
+    vi.mocked(api.saveTabState).mockImplementationOnce(() => new Promise<void>(r => { late = r; }));
+    const first = kind === "discard" ? discardStoredTabs() : flushTabState();
+    try {
+      await vi.advanceTimersByTimeAsync(30_001);
+      useApp.setState({ tabs: [q({ sql: "newer snapshot" })], tabsSaveBlocked: false });
+      const second = flushTabState();
+      await vi.advanceTimersByTimeAsync(0);
+      expect(api.saveTabState).toHaveBeenCalledTimes(2);
+      expect(vi.mocked(api.saveTabState).mock.calls[1][0]).toContain("newer snapshot");
+      await second;
+    } finally {
+      late();
+      await first;
+      vi.useRealTimers();
+    }
+  });
+
+  it("drains an older write before committing the frozen draft even after an ordinary save", async () => {
+    workspace();
+    let finish!: () => void;
+    vi.mocked(api.saveTabState).mockImplementationOnce(() => new Promise<void>((resolve) => { finish = resolve; }));
+    const old = flushTabState();
+    useApp.setState({ tabs: [q({ sql: "final draft" })] });
+    vi.mocked(api.saveUpdateTabs).mockResolvedValue("committed");
+    const final = flushUpdateTabs(41);
+    expect(api.saveUpdateTabs).not.toHaveBeenCalled();
+    finish();
+    await Promise.all([old, final]);
+    expect(api.saveUpdateTabs).toHaveBeenCalledWith(41, "c1", expect.stringContaining("final draft"));
+  });
+
+  it("allows the next ordinary save after a strict IPC reply never arrives", async () => {
+    workspace();
+    vi.useFakeTimers();
+    let late!: () => void;
+    vi.mocked(api.saveUpdateTabs).mockImplementationOnce(() => new Promise(resolve => { late = () => resolve("committed"); }));
+    const expired = flushUpdateTabs(41).catch(() => {});
+    try {
+      await vi.advanceTimersByTimeAsync(30_001);
+      useApp.setState({ tabs: [q({ sql: "newer draft" })] });
+      const newer = flushTabState();
+      await vi.advanceTimersByTimeAsync(0);
+      expect(api.saveTabState).toHaveBeenCalledWith(expect.stringContaining("newer draft"), expect.objectContaining({ scope: expect.objectContaining({ connectionId: "c1" }) }));
+      await newer;
+    } finally {
+      late();
+      await expired;
+      vi.useRealTimers();
+    }
+  });
+
+  it("drops a queued strict snapshot after its attempt has ended", async () => {
+    workspace();
+    let finish!: () => void;
+    vi.mocked(api.saveTabState).mockImplementationOnce(() => new Promise<void>(resolve => { finish = resolve; }));
+    const old = flushTabState();
+    let current = true;
+    const queued = flushUpdateTabs(41, () => current);
+    current = false;
+    finish();
+    await Promise.all([old, queued]);
+    expect(api.saveUpdateTabs).not.toHaveBeenCalled();
+  });
+
+  it("refuses non-owner drafts, failed restores and storage errors", async () => {
+    workspace();
+    vi.mocked(api.saveUpdateTabs).mockResolvedValue("notOwner");
+    await expect(flushUpdateTabs(41)).rejects.toThrow(/another window/i);
+    useApp.setState({ tabsSaveBlocked: true });
+    await expect(flushUpdateTabs(41)).rejects.toThrow(/restore/i);
+    useApp.setState({ tabsSaveBlocked: false });
+    vi.mocked(api.saveUpdateTabs).mockRejectedValue(new Error("disk full"));
+    await expect(flushUpdateTabs(41)).rejects.toThrow("disk full");
   });
 });

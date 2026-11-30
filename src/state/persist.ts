@@ -174,8 +174,24 @@ let saving = 0;
 const pendingListeners = new Set<() => void>();
 const notifyPending = () => pendingListeners.forEach((l) => l());
 
-/** Whether tab state has a write waiting or running: quitting right now would lose it. */
-export const tabStatePending = () => timer !== null || saving > 0;
+// A secondary may be promoted between its autosave and a Dock quit. Ask again before leaving.
+let uncheckedOwner: string | null = null;
+function needsOwnerCheck() {
+  const { active, screen, tabs } = useApp.getState();
+  return screen === "workspace" && tabs.length > 0 && uncheckedOwner === active?.profile.id;
+}
+
+// A debounced or unconfirmed draft that must survive a failed update or lost write response.
+let recoveryConnection: string | undefined;
+function needsRecovery() {
+  const { screen, active } = useApp.getState();
+  return screen === "workspace" && recoveryConnection === (active?.profile.id ?? "");
+}
+
+/** Whether exiting immediately could skip a write or lose tabs whose ownership needs rechecking. */
+export const tabStatePending = () => timer !== null || saving > 0 || needsOwnerCheck() || needsRecovery();
+
+const TAB_CONFLICT = "This window has not loaded the previous window’s saved tabs. Save your drafts separately, close the tabs in this window, and reconnect.";
 
 /** Calls `listener` whenever `tabStatePending()` may have changed. Returns the unsubscribe. */
 export function onTabStatePendingChange(listener: () => void): () => void {
@@ -189,77 +205,211 @@ let lastSaved: string | null = null;
 /** The `tabsNotice` the last failed save showed, cleared by the next successful one. */
 let failedNotice: string | null = null;
 
-function snapshot(): { key: string; json: string } | null {
+function snapshot() {
   const { screen, tabs, activeTabId, active, tabsSaveBlocked } = useApp.getState();
   // The backend scopes the save to the current session; never write outside a workspace.
   if (screen !== "workspace") return null;
   // The stored tabs could not be restored: saving now would overwrite them.
   if (tabsSaveBlocked) return null;
   const json = JSON.stringify(serializeTabs(tabs, activeTabId));
-  return { key: `${active?.profile?.id ?? ""}:${json}`, json };
+  const connectionId = active?.profile?.id ?? "";
+  return { key: `${connectionId}:${json}`, active, connectionId, hasTabs: tabs.length > 0, json };
 }
 
-async function save(): Promise<void> {
-  const snap = snapshot();
-  if (!snap || snap.key === lastSaved) return;
+function confirmSnapshot(connectionId: string, json: string) {
+  lastSaved = `${connectionId}:${json}`;
+  if (recoveryConnection === connectionId && snapshot()?.key === lastSaved) recoveryConnection = undefined;
+}
+
+const WRITE_TIMEOUT = 30_000;
+class UnconfirmedWrite extends Error {
+  constructor() { super("Could not confirm that your tabs were saved. Try saving again."); }
+}
+
+function writeOrdinary(json: string, connectionId: string, discard = false): Promise<api.TabSaveResult | void> {
+  const scope = { connectionId, validUntil: Date.now() + WRITE_TIMEOUT };
+  const write = api.saveTabState(json, { scope, ...(discard && { discard: true }) });
+  return new Promise((resolve, reject) => {
+    const timeout = setTimeout(() => reject(new UnconfirmedWrite()), WRITE_TIMEOUT);
+    write.then(result => {
+      clearTimeout(timeout);
+      if (result === "stale") reject(new UnconfirmedWrite());
+      else resolve(result);
+    }, error => {
+      clearTimeout(timeout);
+      reject(error);
+    });
+  });
+}
+
+// Every write from this webview joins the same queue, including explicit discard and restart.
+let writing: Promise<unknown> | null = null;
+function serializeWrite<T>(write: () => Promise<T>): Promise<T> {
+  const result = writing ? writing.then(write, write) : write();
+  writing = result;
   saving++;
   notifyPending();
+  const done = () => {
+    if (writing === result) writing = null;
+    saving--;
+    notifyPending();
+  };
+  void result.then(done, done);
+  return result;
+}
+
+function save(): Promise<boolean> {
+  return serializeWrite(saveCurrent);
+}
+
+async function saveCurrent(): Promise<boolean> {
+  const snap = snapshot();
+  if (!snap) return !needsRecovery();
+  if (snap.key === lastSaved && !needsRecovery()) return true;
   try {
-    await api.saveTabState(snap.json);
-    lastSaved = snap.key;
+    const result = await writeOrdinary(snap.json, snap.connectionId);
+    // Reconnecting to the same profile creates a new workspace with its own restore/ownership result.
+    if (snap.active !== useApp.getState().active) return false;
+    const recheck = snap.hasTabs && (result === "notOwner" || result === "conflict");
+    uncheckedOwner = recheck ? snap.connectionId : null;
+    if (recheck) lastSaved = null;
+    else confirmSnapshot(snap.connectionId, snap.json);
+    if (result === "conflict" || (recheck && needsRecovery())) {
+      failedNotice = result === "conflict" ? TAB_CONFLICT : "Another window owns the saved tabs. Save your drafts separately and close these tabs to continue.";
+      useApp.setState({ tabsNotice: failedNotice });
+      return false;
+    }
     // Only when it still shows: a newer notice stays.
     if (failedNotice !== null && useApp.getState().tabsNotice === failedNotice) useApp.setState({ tabsNotice: null });
     failedNotice = null;
+    return true;
   } catch (e) {
-    // Not blocking: the next change tries again.
+    if (snap.active !== useApp.getState().active) return false;
+    if (e instanceof UnconfirmedWrite) {
+      lastSaved = null;
+      recoveryConnection = snap.connectionId;
+    }
+    // An interrupted update or an unconfirmed write keeps its draft pending through a retry.
     console.error("save_tab_state failed", e);
     failedNotice = tabsNotSaved(errorMessage(e));
     useApp.setState({ tabsNotice: failedNotice });
-  } finally {
-    saving--;
-    notifyPending();
+    return !needsOwnerCheck() && !needsRecovery();
   }
 }
 
-/** Saves right now. Never rejects: a failure must not block leaving. */
-export async function flushTabState(): Promise<void> {
+/** A false result keeps the workspace open to resolve an inherited snapshot collision. */
+export async function flushTabState(): Promise<boolean> {
+  const written = save();
+  cancelTimer();
+  return written;
+}
+
+function cancelTimer() {
   if (timer) {
     clearTimeout(timer);
     timer = null;
     notifyPending();
   }
-  await save();
+}
+
+/** One deadline bounds the queue wait and the strict IPC response. Native serializes actual writes. */
+export async function flushUpdateTabs(attempt: number, stillWaiting = () => true): Promise<void> {
+  const pending = snapshot();
+  if ((timer !== null || writing !== null) && pending) recoveryConnection = pending.connectionId;
+  cancelTimer();
+  let expired = false;
+  let deadline: ReturnType<typeof setTimeout> | undefined;
+  const timeout = new Promise<never>((_, reject) => {
+    deadline = setTimeout(() => {
+      expired = true;
+      reject(new Error("Could not confirm that your tabs were saved. Check again."));
+    }, WRITE_TIMEOUT);
+  });
+  const write = serializeWrite(async () => {
+    if (expired || !stillWaiting()) return;
+    const { active, screen, tabs, activeTabId, tabsSaveBlocked } = useApp.getState();
+    if (screen !== "workspace") return;
+    if (tabsSaveBlocked) {
+      if (tabs.length) throw new Error("Reconnect to restore or discard the saved tabs before updating.");
+      return;
+    }
+    if (!active) throw new Error("Reconnect before updating.");
+    const json = JSON.stringify(serializeTabs(tabs, activeTabId));
+    const result = await Promise.race([api.saveUpdateTabs(attempt, active.profile.id, json), timeout]);
+    if ((result === "notOwner" || result === "preserved") && !tabs.length) {
+      confirmSnapshot(active.profile.id, json);
+      return;
+    }
+    if (result === "conflict" || result === "notOwner") {
+      uncheckedOwner = active.profile.id;
+      lastSaved = null;
+      throw new Error(result === "conflict" ? TAB_CONFLICT : "Another window owns the saved tabs. Save your drafts and close the tabs in this window before updating.");
+    }
+    if (result !== "committed" && result !== "unchanged") throw new Error("Could not confirm that your tabs were saved.");
+    uncheckedOwner = null;
+    confirmSnapshot(active.profile.id, json);
+  });
+  try {
+    await Promise.race([write, timeout]);
+  } catch (error) {
+    lastSaved = null;
+    throw error;
+  } finally {
+    clearTimeout(deadline);
+    if (needsRecovery() && useApp.getState().updateAttempt === null) scheduleSave();
+  }
 }
 
 /**
  * Overwrites the stored tabs that could not be restored with this window's current tabs and
  * lifts the save block. Never rejects: a failed write keeps saving blocked and says why.
  */
-export async function discardStoredTabs(): Promise<void> {
+export function discardStoredTabs(): Promise<void> {
+  return serializeWrite(discardCurrent);
+}
+
+async function discardCurrent(): Promise<void> {
   const { tabs, activeTabId, active } = useApp.getState();
   const json = JSON.stringify(serializeTabs(tabs, activeTabId));
-  saving++;
-  notifyPending();
   try {
-    await api.saveTabState(json);
-    lastSaved = `${active?.profile?.id ?? ""}:${json}`;
+    const result = await writeOrdinary(json, active?.profile?.id ?? "", true);
+    if (active !== useApp.getState().active) return;
+    if (result === "notOwner") throw new Error("Another window owns the saved tabs. Reconnect before discarding them.");
+    uncheckedOwner = null;
     useApp.setState({ tabsSaveBlocked: false, tabsNotice: null });
+    confirmSnapshot(active?.profile?.id ?? "", json);
     // A change made during the write was skipped while saving was blocked.
     void save();
   } catch (e) {
+    if (active !== useApp.getState().active) return;
+    if (e instanceof UnconfirmedWrite) {
+      lastSaved = null;
+      recoveryConnection = active?.profile?.id ?? "";
+    }
     useApp.setState({ tabsSaveBlocked: true, tabsNotice: `Couldn't discard the saved tabs: ${errorMessage(e)}` });
-  } finally {
-    saving--;
-    notifyPending();
   }
+}
+
+function scheduleSave() {
+  if (timer !== null) clearTimeout(timer);
+  timer = setTimeout(() => {
+    timer = null;
+    void save();
+    notifyPending();
+  }, SAVE_DELAY_MS);
+  notifyPending();
 }
 
 export function startTabPersistence(): () => void {
   const unsubscribe = useApp.subscribe((s, prev) => {
-    if (s.tabs === prev.tabs && s.activeTabId === prev.activeTabId) return;
     if (s.screen !== "workspace") return;
-    if (timer) clearTimeout(timer);
+    const retryOnThaw = prev.updateAttempt !== null && s.updateAttempt === null && needsRecovery();
+    if (s.active !== prev.active || prev.screen !== "workspace") {
+      lastSaved = null;
+      uncheckedOwner = null;
+    } else if (!retryOnThaw && s.tabs === prev.tabs && s.activeTabId === prev.activeTabId) return;
     if (saveStartedOrEnded(s.tabs, prev.tabs)) {
+      if (timer !== null) clearTimeout(timer);
       // Not debounced: a crash during the save or just after its commit must not restore the
       // changes unmarked (saved twice) or as they were before the commit.
       timer = null;
@@ -267,18 +417,15 @@ export function startTabPersistence(): () => void {
       notifyPending();
       return;
     }
-    timer = setTimeout(() => {
-      timer = null;
-      void save();
-      notifyPending();
-    }, SAVE_DELAY_MS);
-    notifyPending();
+    scheduleSave();
   });
   return () => {
     unsubscribe();
     if (timer) clearTimeout(timer);
     timer = null;
     lastSaved = null;
+    uncheckedOwner = null;
+    recoveryConnection = undefined;
     failedNotice = null;
     notifyPending();
   };

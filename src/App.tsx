@@ -1,9 +1,11 @@
-import { useEffect } from "react";
+import { useEffect, useLayoutEffect, useRef } from "react";
 import { homeDir } from "@tauri-apps/api/path";
+import { Button } from "./components/Button";
 import { ConnectionsScreen } from "./connections/ConnectionsScreen";
 import { setHomeDir } from "./connections/profile";
 import { CommandPaletteHost } from "./palette/CommandPalette";
 import { useWindowEvents } from "./shell/useWindowEvents";
+import { LeaveGuard } from "./shell/LeaveGuard";
 import { Workspace } from "./shell/Workspace";
 import { startTabPersistence } from "./state/persist";
 import { useApp } from "./state/store";
@@ -12,7 +14,30 @@ function App() {
   const screen = useApp((s) => s.screen);
   const loadConnections = useApp((s) => s.loadConnections);
 
-  useWindowEvents();
+  const attempt = useApp((s) => s.updateAttempt);
+  const stage = useApp((s) => s.updateStage);
+  const leave = useApp((s) => s.leave);
+  const content = useRef<HTMLElement>(null);
+  const { download, cancelUpdate } = useWindowEvents();
+  useLayoutEffect(() => {
+    if (content.current) content.current.inert = attempt !== null;
+    const portal = document.getElementById("portal");
+    if (portal) portal.inert = attempt !== null;
+    if (attempt === null) return;
+    // Native keyboard shortcuts and document/window listeners can fire even when
+    // focus is outside an inert element. Keep normal button navigation in the sheet.
+    const intercept = (event: KeyboardEvent) => {
+      event.stopImmediatePropagation();
+      if (event.key === "Escape") {
+        const cancel = document.querySelector<HTMLButtonElement>(".leave-actions button");
+        cancel?.click();
+      }
+      if (event.metaKey || event.ctrlKey || event.altKey ||
+          !["Tab", "Enter", " "].includes(event.key)) event.preventDefault();
+    };
+    window.addEventListener("keydown", intercept, true);
+    return () => window.removeEventListener("keydown", intercept, true);
+  }, [attempt]);
 
   useEffect(() => startTabPersistence(), []);
 
@@ -27,10 +52,24 @@ function App() {
   }, [loadConnections]);
 
   return (
-    <main>
-      {screen === "connections" ? <ConnectionsScreen /> : <Workspace />}
-      <CommandPaletteHost />
-    </main>
+    <>
+      <main ref={content}>
+        {screen === "connections" ? <ConnectionsScreen /> : <Workspace />}
+        <CommandPaletteHost />
+      </main>
+      {download && <div className="update-download" role="status">{download}</div>}
+      {screen === "workspace" && <LeaveGuard />}
+      {attempt !== null && !leave && (
+        <div className="leave-scrim">
+          <div className="leave-sheet" role="dialog" aria-label="Update restart">
+            <p role="status">{stage === "installing" ? "Preparing to install the update…" : stage === "stopping" ? "Cancelling the update…" : "Waiting for Porthole windows and active work before restarting…"}</p>
+            <div className="leave-actions">
+              <Button variant="secondary" disabled={stage !== "waiting"} label="Cancel update" onClick={cancelUpdate} />
+            </div>
+          </div>
+        </div>
+      )}
+    </>
   );
 }
 

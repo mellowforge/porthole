@@ -2,7 +2,6 @@ import { useShortcuts } from "../hooks/useShortcuts";
 import { Button } from "../components/Button";
 import { discardStoredTabs } from "../state/persist";
 import { useApp } from "../state/store";
-import { LeaveGuard } from "./LeaveGuard";
 import { Sidebar } from "./Sidebar";
 import { QueryView } from "../query/QueryView";
 import { TableView } from "../table/TableView";
@@ -62,7 +61,6 @@ export function Workspace() {
           </div>
         </div>
       </div>
-      <LeaveGuard />
     </div>
   );
 }

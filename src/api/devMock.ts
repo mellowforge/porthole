@@ -565,7 +565,7 @@ export async function mockInvoke(cmd: string, args?: Record<string, unknown>): P
       return delay(tabState);
     case "save_tab_state":
       tabState = String(args?.json ?? "");
-      return delay(undefined);
+      return delay("committed");
     case "cancel_query":
     case "cancel_export":
     case "reveal_export":

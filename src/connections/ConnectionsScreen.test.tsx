@@ -4,6 +4,8 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { ConnectionProfile, NetworkProfile, ProfileBase } from "../api/types";
 
 vi.mock("../api/tauri", () => ({
+  updateReply: vi.fn(),
+  updateWindowIdle: vi.fn(),
   listConnections: vi.fn(),
   saveConnection: vi.fn(),
   deleteConnection: vi.fn(),
@@ -14,6 +16,7 @@ vi.mock("../api/tauri", () => ({
 
 import * as api from "../api/tauri";
 import { useApp } from "../state/store";
+import { restartListener } from "../shell/updateRestart";
 import { ConnectionsScreen } from "./ConnectionsScreen";
 import { setHomeDir } from "./profile";
 
@@ -299,5 +302,63 @@ describe("ConnectionsScreen", () => {
     await userEvent.type(input, timeout);
     expect(screen.getByText(/Timeout must be a whole number of seconds, at least 1/)).toBeTruthy();
     expect((screen.getByText("Save").closest("button") as HTMLButtonElement).disabled).toBe(true);
+  });
+});
+
+describe("update restart from the connection form", () => {
+  async function check(attempt: number, kind: "approved" | "blocked") {
+    vi.mocked(api.updateReply).mockResolvedValue(true);
+    vi.mocked(api.updateWindowIdle).mockResolvedValue(true);
+    const listener = restartListener();
+    try {
+      act(() => listener.handle({ attempt, action: "begin" }));
+      await waitFor(() => expect(api.updateReply).toHaveBeenCalledWith(attempt, kind === "approved"
+        ? { kind } : { kind, message: expect.stringMatching(/connection/i) }));
+      if (kind === "blocked") expect(api.updateReply).not.toHaveBeenCalledWith(attempt, { kind: "approved" });
+    } finally {
+      act(() => listener.handle({ attempt, action: "end" }));
+      listener.dispose();
+    }
+  }
+
+  it("approves a pristine new form and a just-saved form, but protects an unsaved profile edit", async () => {
+    render(<ConnectionsScreen />);
+    await check(1, "approved");
+    fireEvent.change(screen.getByLabelText("Name"), { target: { value: "Draft profile" } });
+    await check(2, "blocked");
+    await userEvent.click(screen.getByRole("button", { name: "Save" }));
+    await waitFor(() => expect(useApp.getState().selectedConnectionId).toBe("new-id"));
+    await check(3, "approved");
+  });
+
+  it("waits for the SSH passphrase prompt on an unchanged saved connection", async () => {
+    const ssh = { host: "bastion.example", port: 22, user: "dev", auth: { method: "keyFile" as const, privateKeyPath: "/tmp/key" } };
+    useApp.setState({ connections: [profile({ id: "ssh", ssh })], selectedConnectionId: "ssh" });
+    vi.mocked(api.testConnection).mockRejectedValueOnce({ kind: "sshPassphrase", message: "Enter your passphrase." });
+    render(<ConnectionsScreen />);
+    await userEvent.click(screen.getByRole("button", { name: "Test connection" }));
+    await userEvent.type(await screen.findByLabelText("Private key passphrase"), "fixture");
+    await check(1, "blocked");
+    await userEvent.click(screen.getByRole("button", { name: "Cancel" }));
+    await check(2, "approved");
+  });
+
+  it("protects a password-only edit on an existing profile until its save succeeds", async () => {
+    useApp.setState({ selectedConnectionId: "l" });
+    render(<ConnectionsScreen />);
+    await check(1, "approved");
+    fireEvent.change(screen.getByLabelText("Password"), { target: { value: "fixture draft" } });
+    await check(2, "blocked");
+    vi.mocked(api.saveConnection).mockRejectedValueOnce(new Error("save failed"));
+    await userEvent.click(screen.getByRole("button", { name: "Save" }));
+    await screen.findByText(/save failed/);
+    await check(3, "blocked");
+    await userEvent.click(screen.getByRole("button", { name: "Save" }));
+    await waitFor(() => expect(api.listConnections).toHaveBeenCalled());
+    await check(4, "approved");
+    fireEvent.change(screen.getByLabelText("Password"), { target: { value: "" } });
+    await check(5, "blocked");
+    fireEvent.change(screen.getByLabelText("Password"), { target: { value: "fixture draft" } });
+    await check(6, "approved");
   });
 });

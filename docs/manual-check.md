@@ -75,7 +75,7 @@ npm run tauri dev
 55. With `begin; select 1` open in the tab, switch the chip to another database → the prompt `“Query 1” has an open transaction.` appears first; Cancel keeps the chip as it was, Roll back switches. Switch to a database that was dropped meanwhile and run → an inline error, and the tab can switch back.
 56. Press ⌘Q right after ⇧⌘N: if nothing happens (the new window wasn't listening yet), ⌘Q again asks. A minimized or hidden window that is asked comes to the front.
 57. Rename a connection in window A: window B's Connections list shows the new name.
-58. Close a window while it is still connecting to a slow host, then connect another window to the same connection: its tabs restore and save. Likewise, after **Switch connection** in window A, window B on the same connection saves its tabs.
+58. Close a window while it is still connecting to a slow host, then connect another window to the same connection: its tabs restore and save. After **Switch connection** in window A, window B on the same connection can save if the stored snapshot is empty or matches B’s tabs. If A saved a SQL draft and B is empty, close B, reconnect to the same profile, and confirm A’s draft restores. If B has different tabs, try switching or quitting and confirm B stays open with instructions for saving its drafts.
 59. ⇧⌘N right after closing a window works, and each new window opens down and right of the focused one. If opening fails, the workspace shows `Couldn't open a new window: …`. Closing the last window leaves the app running (its menu bar and Dock icon stay); clicking the Dock icon or ⇧⌘N opens a window on the Connections screen, and ⌘Q quits.
 60. During a big export, memory stays flat (Activity Monitor), and switching connection doesn't hang (the export is cancelled). ⌘Q during an export quits within a second and leaves no `.part` file.
 
@@ -238,6 +238,48 @@ Run `bash scripts/test-ssh.sh --manual` to keep a disposable bastion and databas
 4. Edit the profile, switch to an encrypted private key file, and connect. Leave **Remember in Keychain** off, reconnect, and verify the passphrase prompt reappears. Retry with it on, confirm the next connection opens without prompting, then use **Forget saved passphrase** and check that prompting resumes.
 5. Rotate the bastion’s host key. Confirm that testing and connecting stop at the warning. Enter the new fingerprint from the bastion’s administrator and retry. Remove the test connection and verify its saved SSH passphrase is gone from Keychain.
 
+## macOS updater
+
+Use two packaged debug builds with the same disposable product name and bundle ID, such as `Porthole Update Smoke` and `io.github.mellowforge.porthole.updater-smoke`. The fixture ID gives the builds their own application support directory and skips the import of legacy Porthole data. Create fresh test profiles so that the fixture’s Keychain accounts use their own connection IDs. Run the fixture checks from an installed `.app` copied to a writable test directory. Use `npm run dev` with `/?mock` to rehearse the edit and transaction prompts. The download, native dialogs, installation, and relaunch checks require packaged apps.
+
+### Two-version fixture
+
+1. Choose a scratch directory outside the checkout and create a `feed` subdirectory. From a terminal with no release credentials in the shell, run the following from the repository root. Use an absolute path in the scratch directory and enter a disposable test passphrase when prompted.
+
+   ```sh
+   (
+     unset CI
+     ./node_modules/.bin/tauri signer generate -w "/absolute/scratch/path/updater.key"
+   )
+   ```
+
+2. Make a Tauri config overlay for each build, using `version` values `1.4.100` and `1.4.101`, the same `productName` and `identifier`, and this `plugins.updater` configuration. Read the public key text from the fixture key’s `.pub` file.
+
+   ```json
+   {
+     "endpoints": ["http://127.0.0.1:14824/latest.json"],
+     "pubkey": "<fixture public key>",
+     "requireSignedVersion": true,
+     "dangerousInsecureTransportProtocol": true
+   }
+   ```
+
+3. For each overlay, run `npm run tauri build -- --debug --bundles app --no-sign --config <overlay-path> -- --locked`. Save each `.app` in its own directory before building the next version. Use `codesign --force --sign - <fixture-app-path>` to ad hoc sign each saved app, and `codesign --verify --deep --strict <fixture-app-path>` to check it. Verify `CFBundleShortVersionString` and `CFBundleIdentifier` in both `Contents/Info.plist` files.
+4. Create a `fixture.app.tar.gz` in `feed` from the `1.4.101` bundle. Use one `.app` directory at the root of the archive, with `COPYFILE_DISABLE=1` and the tar options `--no-mac-metadata --no-xattrs --no-acls --no-fflags`. From an interactive terminal, sign the archive using `./node_modules/.bin/tauri signer sign --private-key-path <absolute-test-key-path> --app-version 1.4.101 <archive-path>` and enter the test passphrase when prompted. In `feed/latest.json`, set `version` to `1.4.101` and `platforms.macos-universal` to an object with `url` set to `http://127.0.0.1:14824/fixture.app.tar.gz` and `signature` set to the trimmed contents of `fixture.app.tar.gz.sig`.
+5. From the scratch directory, serve the fixture over loopback. Stop the server and retain or remove the test bundles and key when finished.
+
+   ```sh
+   python3 -m http.server 14824 --bind 127.0.0.1 --directory feed
+   ```
+
+### Installed-to-installed checks
+
+- Launch an installed copy of `1.4.100` with the valid fixture online. Verify that the launch check offers `1.4.101` once. Choose **Later** and confirm the old version stays open. Use **Porthole → Check for Updates…** to get the offer again. With the feed offline, confirm that startup stays quiet and the menu check reports an error. Restore the feed for the remaining checks.
+- Create a disposable PostgreSQL profile with a saved password, a saved query with parameter values, some history, and open tabs. Record the connection ID. Quit and snapshot the fixture’s application support directory before the first update. Reopen, connect in two windows using separate test profiles, and leave a pending grid edit in one and an open transaction in the other. Choose **Download and Restart**. Once verification finishes, check that each affected window asks about its work. Resolve the first prompt, then cancel the second. Verify that `1.4.100` still runs, the canceled work remains available, and any save or commit already completed still applies. Check that the windows accept input again and a retry works.
+- Repeat with a grid edit that fails to save, such as a string longer than the `fx.typed.v` limit in step 42. Verify the prompt shows the error and keeps the change pending, with no installation or restart. If two windows share a connection, leave query-tab work in the secondary window whose tabs cannot be persisted. Check that Porthole identifies the affected window and stops the update so you can resolve that work before retrying.
+- With the old app running, try a manifest with an invalid signature or an archive changed after signing. Approve the download. Verify that it fails before any window approval, the old bundle stays in place, and the app keeps running. Restore the valid fixture. Also try the valid update from a copy on a read-only disk image. Verify that installation fails without a restart and the old version remains, then return to the writable copy.
+- Retry the valid update from the writable copy. Resolve all window prompts and confirm the same installed bundle relaunches as `1.4.101`. Check the bundle version in its `Contents/Info.plist`. Confirm that the profiles and connection IDs persist, reconnect with the saved password, and check saved query parameter values, history, and the tabs restored on reconnect. If the fixture uses SSH, also check that the remembered test passphrase still works. Inspect the throwaway `app.db` with the query in [Keychain and stored profile](#keychain-and-stored-profile) using the fixture path and confirm there are no stored passwords or passphrases in `profile_json`. The menu should report that `1.4.101` is up to date.
+- Rehearse rollback on the disposable fixture. Quit, keep a copy of the updated application support directory, then replace the app with `1.4.100` and pair it with the pre-update snapshot. Check that the older app opens the snapshot, the test credential still works, and saved queries and tabs match the snapshot. [Manual reinstall and rollback](../CONTRIBUTING.md#manual-reinstall-and-rollback)
 
 ## Internal Windows and Linux packages
 

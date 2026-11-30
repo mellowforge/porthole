@@ -819,3 +819,16 @@ button.side-item[aria-current="true"] { background: var(--selected); font-weight
   --gdg-text-light: var(--muted);
   --gdg-accent-color: var(--text-2);
 }
+
+.update-download {
+  position: fixed;
+  bottom: 1rem;
+  right: 1rem;
+  z-index: 40;
+  padding: 0.5rem 0.875rem;
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  color: var(--text);
+  background: var(--surface-2);
+  pointer-events: none;
+}

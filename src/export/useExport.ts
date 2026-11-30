@@ -1,3 +1,4 @@
+import { trackWorkspaceWork } from "../state/store";
 import { useCallback, useRef, useState } from "react";
 import { cancelExport, revealExport } from "../api/tauri";
 import type { ExportOutcome } from "../api/types";
@@ -31,9 +32,9 @@ export function useExport() {
     running.current = id;
     setState({ kind: "running", id, rows: 0 });
     try {
-      const outcome = await run(id, (rows) => {
+      const outcome = await trackWorkspaceWork(() => run(id, (rows) => {
         if (running.current === id) setState({ kind: "running", id, rows });
-      });
+      }));
       if (outcome.kind === "done") {
         setState({ kind: "done", rows: outcome.rows, path: outcome.path, fileName: outcome.fileName });
       } else if (outcome.kind === "canceled") {
