@@ -244,7 +244,15 @@ Use two packaged debug builds with the same disposable product name and bundle I
 
 ### Two-version fixture
 
-1. Choose a scratch directory outside the checkout and create a `feed` subdirectory. Generate a disposable updater key with `./node_modules/.bin/tauri signer generate -w <absolute-test-key-path>`. Use a fresh test key and passphrase with no release credentials in the shell.
+1. Choose a scratch directory outside the checkout and create a `feed` subdirectory. From a terminal with no release credentials in the shell, run the following from the repository root. Use an absolute path in the scratch directory and enter a disposable test passphrase when prompted.
+
+   ```sh
+   (
+     unset CI
+     ./node_modules/.bin/tauri signer generate -w "/absolute/scratch/path/updater.key"
+   )
+   ```
+
 2. Make a Tauri config overlay for each build, using `version` values `1.4.100` and `1.4.101`, the same `productName` and `identifier`, and this `plugins.updater` configuration. Read the public key text from the fixture key’s `.pub` file.
 
    ```json
@@ -257,7 +265,7 @@ Use two packaged debug builds with the same disposable product name and bundle I
    ```
 
 3. For each overlay, run `npm run tauri build -- --debug --bundles app --no-sign --config <overlay-path> -- --locked`. Save each `.app` in its own directory before building the next version. Use `codesign --force --sign - <fixture-app-path>` to ad hoc sign each saved app, and `codesign --verify --deep --strict <fixture-app-path>` to check it. Verify `CFBundleShortVersionString` and `CFBundleIdentifier` in both `Contents/Info.plist` files.
-4. Create a `fixture.app.tar.gz` in `feed` from the `1.4.101` bundle. Use one `.app` directory at the root of the archive, with `COPYFILE_DISABLE=1` and the tar options `--no-mac-metadata --no-xattrs --no-acls --no-fflags`. Sign the archive using `./node_modules/.bin/tauri signer sign --private-key-path <absolute-test-key-path> --app-version 1.4.101 <archive-path>` and enter the test passphrase if prompted. In `feed/latest.json`, set `version` to `1.4.101` and `platforms.macos-universal` to an object with `url` set to `http://127.0.0.1:14824/fixture.app.tar.gz` and `signature` set to the trimmed contents of `fixture.app.tar.gz.sig`.
+4. Create a `fixture.app.tar.gz` in `feed` from the `1.4.101` bundle. Use one `.app` directory at the root of the archive, with `COPYFILE_DISABLE=1` and the tar options `--no-mac-metadata --no-xattrs --no-acls --no-fflags`. From an interactive terminal, sign the archive using `./node_modules/.bin/tauri signer sign --private-key-path <absolute-test-key-path> --app-version 1.4.101 <archive-path>` and enter the test passphrase when prompted. In `feed/latest.json`, set `version` to `1.4.101` and `platforms.macos-universal` to an object with `url` set to `http://127.0.0.1:14824/fixture.app.tar.gz` and `signature` set to the trimmed contents of `fixture.app.tar.gz.sig`.
 5. From the scratch directory, serve the fixture over loopback. Stop the server and retain or remove the test bundles and key when finished.
 
    ```sh
