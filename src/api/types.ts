@@ -32,7 +32,7 @@ export interface SshConfig {
   host: string;
   port: number;
   user: string;
-  auth: { method: "agent" } | { method: "keyFile"; privateKeyPath: string };
+  auth: { method: "agent"; provider?: "onePassword" } | { method: "keyFile"; privateKeyPath: string };
 }
 
 export interface SshAttempt {

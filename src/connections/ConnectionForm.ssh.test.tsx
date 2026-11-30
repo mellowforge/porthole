@@ -7,6 +7,24 @@ import * as api from "../api/tauri";
 vi.mock("../api/tauri", () => ({ testConnection: vi.fn() }));
 beforeEach(() => vi.resetAllMocks());
 
+it("passes an explicitly selected 1Password SSH agent to the connection test", async () => {
+  const test = vi.mocked(api.testConnection);
+  test.mockResolvedValueOnce({ latencyMs: 5, serverVersion: "17" });
+  const initial = newProfile();
+  if (initial.transport !== "network") throw new Error("Expected a network profile");
+  initial.ssh = { host: "bastion.example.com", port: 22, user: "deploy", auth: { method: "agent" } };
+  const user = userEvent.setup();
+  render(<ConnectionForm initial={initial} onSaved={vi.fn()} onDeleted={vi.fn()} />);
+
+  const auth = screen.getByLabelText("SSH authentication");
+  await user.selectOptions(auth, "onePassword");
+  await user.click(screen.getByRole("button", { name: "Test connection" }));
+  await screen.findByText(/Test passed/);
+  expect(test).toHaveBeenCalledWith(expect.objectContaining({
+    ssh: { ...initial.ssh, auth: { method: "agent", provider: "onePassword" } },
+  }), "");
+});
+
 it("passes the SSH configuration to the test and retries with the confirmed fingerprint", async () => {
   const test = vi.mocked(api.testConnection);
   test.mockRejectedValueOnce({ kind: "sshHostUnknown", message: "Unknown SSH host key", algorithm: "ssh-ed25519", fingerprint: "SHA256:example" });

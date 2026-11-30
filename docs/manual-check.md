@@ -237,6 +237,7 @@ Run `bash scripts/test-ssh.sh --manual` to keep a disposable bastion and databas
 3. Choose **Connect**, browse a table, and run a query. Open another window on the same connection, then close the first window and confirm queries still run in the second.
 4. Edit the profile, switch to an encrypted private key file, and connect. Leave **Remember in Keychain** off, reconnect, and verify the passphrase prompt reappears. Retry with it on, confirm the next connection opens without prompting, then use **Forget saved passphrase** and check that prompting resumes.
 5. Rotate the bastion’s host key. Confirm that testing and connecting stop at the warning. Enter the new fingerprint from the bastion’s administrator and retry. Remove the test connection and verify its saved SSH passphrase is gone from Keychain.
+6. With 1Password’s SSH agent enabled and a test bastion that authorizes one of its keys, launch Porthole from Finder and choose **1Password SSH agent**. Test the connection, approve the signing request if prompted, then connect. Reopen the profile and confirm the selected agent persisted.
 
 ## macOS updater
 

@@ -33,6 +33,8 @@ interface SettingsProps {
 
 export function SshSettings({ ssh, onChange, chooseKey, forget, busy }: SettingsProps) {
   const [open, setOpen] = useState(!!ssh);
+  const mac = isMac();
+  const authChoice = ssh?.auth.method === "agent" ? ssh.auth.provider ?? "agent" : ssh?.auth.method;
   return (
     <details open={open} onToggle={(event) => setOpen(event.currentTarget.open)}>
       <summary>SSH tunnel <span className="conn-summary-value">{ssh ? "On" : "Off"}</span></summary>
@@ -48,10 +50,17 @@ export function SshSettings({ ssh, onChange, chooseKey, forget, busy }: Settings
           <label>SSH port<input type="number" min="1" max="65535" value={Number.isNaN(ssh.port) ? "" : ssh.port}
             onChange={(e) => onChange({ ...ssh, port: e.target.valueAsNumber })} /></label>
           <label>SSH username<input value={ssh.user} onChange={(e) => onChange({ ...ssh, user: e.target.value })} /></label>
-          <label>SSH authentication<select value={ssh.auth.method} onChange={(e) => onChange({
-            ...ssh, auth: e.target.value === "agent" ? { method: "agent" } : { method: "keyFile", privateKeyPath: "" },
-          })}>
+          <label>SSH authentication<select value={authChoice} onChange={(e) => {
+            const choice = e.target.value;
+            const auth: SshConfig["auth"] = choice === "keyFile"
+              ? { method: "keyFile", privateKeyPath: "" }
+              : { method: "agent", ...(choice === "onePassword" && { provider: "onePassword" }) };
+            onChange({ ...ssh, auth });
+          }}>
             <option value="agent">SSH agent</option>
+            {(mac || authChoice === "onePassword") && (
+              <option value="onePassword" disabled={!mac}>1Password SSH agent</option>
+            )}
             <option value="keyFile">Private key file</option>
           </select></label>
           {ssh.auth.method === "keyFile" && <>
