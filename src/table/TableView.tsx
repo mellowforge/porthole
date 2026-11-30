@@ -259,14 +259,16 @@ export function TableView({ tab }: { tab: TableTab }) {
   }, [load]);
 
   // After a save, refetch the page the user is on, with its filter and sort.
+  const updateAttempt = useApp((s) => s.updateAttempt);
   const reloadNonce = tab.reloadNonce ?? 0;
   const seenNonce = useRef(reloadNonce);
   useEffect(() => {
-    if (seenNonce.current === reloadNonce) return;
+    // Keep the reload pending until thaw. Its fetch updates the persisted view.
+    if (updateAttempt !== null || seenNonce.current === reloadNonce) return;
     seenNonce.current = reloadNonce;
     const r = lastReq.current;
     if (r) void load({ filter: r.filter ?? null, sort: r.sort ?? null, page: r.page }, true);
-  }, [reloadNonce, load]);
+  }, [reloadNonce, load, updateAttempt]);
 
   useEffect(() => {
     if (mode !== "structure" || structure) return;

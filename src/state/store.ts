@@ -295,6 +295,7 @@ export const quitNeedsAsk = (s: Pick<AppState, "screen" | "tabs" | "leave">): bo
       s.tabs.some((t) => t.kind === "table" && t.saving === true)));
 
 export interface AppState {
+  connectionFormDirty: boolean;
   updateAttempt: number | null;
   updateInstalling: boolean;
   screen: "connections" | "workspace";
@@ -399,6 +400,7 @@ export interface AppState {
 }
 
 export const useApp = create<AppState>((set, get) => ({
+  connectionFormDirty: false,
   updateAttempt: null,
   updateInstalling: false,
   screen: "connections",

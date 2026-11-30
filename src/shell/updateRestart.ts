@@ -41,7 +41,7 @@ export function restartListener() {
     let changed = false;
     stopWatching = useApp.subscribe((s) => {
       if (changed || !current(id)) return;
-      if (s.screen === atRest.screen && s.active?.profile.id === atRest.active?.profile.id &&
+      if (s.connectionFormDirty === atRest.connectionFormDirty && s.screen === atRest.screen && s.active?.profile.id === atRest.active?.profile.id &&
           s.tabs === atRest.tabs && s.activeTabId === atRest.activeTabId && s.tabsSaveBlocked === atRest.tabsSaveBlocked) return;
       changed = true;
       void reply(id, { kind: "blocked", message: "The workspace changed while saving. Check for updates again." });
@@ -89,9 +89,11 @@ export function restartListener() {
       await new Promise((resolve) => setTimeout(resolve, 200));
     }
     if (!current(id)) return;
-    const { screen, tabs, requestLeave } = useApp.getState();
+    const { screen, tabs, requestLeave, connectionFormDirty } = useApp.getState();
     if (screen === "workspace") {
       requestLeave("update", leaveTabIds(tabs), () => void approve(id), () => void reply(id, { kind: "cancelled" }));
+    } else if (connectionFormDirty) {
+      await reply(id, { kind: "blocked", message: "Save or discard your connection changes, then check for updates again." });
     } else {
       await approve(id);
     }

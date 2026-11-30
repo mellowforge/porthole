@@ -5,6 +5,9 @@ import type { ColumnInfo, ConnectedInfo, TablePage } from "../api/types";
 import { emptyPending } from "./pending";
 
 vi.mock("../api/tauri", () => ({
+  updateReply: vi.fn(),
+  updateWindowIdle: vi.fn(),
+  saveUpdateTabs: vi.fn(),
   fetchPage: vi.fn(),
   tableStructure: vi.fn(),
   previewChanges: vi.fn(),
@@ -14,6 +17,8 @@ vi.mock("./DataGrid", () => ({ DataGrid: () => <div data-testid="grid" /> }));
 
 import * as api from "../api/tauri";
 import { type TableTab, useApp } from "../state/store";
+import { restartListener } from "../shell/updateRestart";
+import { LeaveGuard } from "../shell/LeaveGuard";
 import { TableView } from "./TableView";
 
 const col = (name: string, over: Partial<ColumnInfo> = {}): ColumnInfo => ({
@@ -364,4 +369,27 @@ describe("pending bar and save", () => {
     await waitFor(() => expect(pendingNow().edits).toEqual({}));
     expect(applyChanges).toHaveBeenCalledTimes(1);
   });
+});
+
+it("saves edits for update approval and reloads the grid once if the attempt thaws", async () => {
+  useApp.setState({ screen: "workspace" });
+  vi.mocked(api.updateReply).mockResolvedValue(true);
+  vi.mocked(api.updateWindowIdle).mockResolvedValue(true);
+  vi.mocked(api.saveUpdateTabs).mockResolvedValue("committed");
+  render(<><Live /><LeaveGuard /></>);
+  await screen.findByTestId("grid");
+  makeThreeChanges();
+  const listener = restartListener();
+  try {
+    act(() => listener.handle({ attempt: 1, action: "begin" }));
+    await userEvent.click(await screen.findByRole("button", { name: "Save" }));
+    await waitFor(() => expect(api.updateReply).toHaveBeenCalledWith(1, { kind: "approved" }));
+    expect(applyChanges).toHaveBeenCalledTimes(1);
+    expect(fetchPage).toHaveBeenCalledTimes(1);
+    expect(api.updateReply).not.toHaveBeenCalledWith(1, expect.objectContaining({ kind: "blocked" }));
+  } finally {
+    act(() => listener.handle({ attempt: 1, action: "end" }));
+    listener.dispose();
+  }
+  await waitFor(() => expect(fetchPage).toHaveBeenCalledTimes(2));
 });
