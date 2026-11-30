@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import * as api from "../api/tauri";
-import type { AppError, Editing, PageRequest, SortSpec, TablePage, TableStructure } from "../api/types";
+import type { AppError, Editing, PageRequest, SortSpec, TablePage, TableRef, TableStructure } from "../api/types";
 import { Button } from "../components/Button";
 import { canStopPage } from "../connections/profile";
 import { useShortcuts } from "../hooks/useShortcuts";
@@ -178,7 +178,17 @@ export function TableView({ tab }: { tab: TableTab }) {
     runExportRef.current(exportRequest.format);
   }, [exportRequest, loaded, exportRunning, setExportRequest]);
 
-  const lastReq = useRef<{ req: PageRequest; loadId: string } | null>(null);
+  const lastReq = useRef<PageRequest | null>(null);
+  const running = useRef(new Map<string, { table: TableRef; cancellation?: Promise<void> }>());
+  const cancelRunning = useCallback(() => {
+    const cancellations = Array.from(running.current, ([id, entry]) => {
+      entry.cancellation ??= api.cancelPage(entry.table, id).then((count) => {
+        if (count > 0) running.current.delete(id);
+      }).finally(() => { delete entry.cancellation; });
+      return entry.cancellation;
+    });
+    return Promise.all(cancellations);
+  }, []);
   const seq = useRef(0);
   // Set once the load in flight has run for STOP_AFTER_MS; a new load starts the wait again.
   const [slow, setSlow] = useState(false);
@@ -191,7 +201,14 @@ export function TableView({ tab }: { tab: TableTab }) {
       clearExport();
       const req: PageRequest = { table, ...next, pageSize: PAGE_SIZE };
       const loadId = crypto.randomUUID();
-      lastReq.current = { req, loadId };
+      lastReq.current = req;
+      const loadKind = useApp.getState().active?.profile?.kind;
+      if (loadKind && canStopPage(loadKind)) {
+        // A replaced load may still hold a server connection. A failure or an early zero
+        // stays eligible for Stop until its fetch settles.
+        void cancelRunning().catch((e) => console.error("cancel_page failed", e));
+        running.current.set(loadId, { table });
+      }
       const id = ++seq.current;
       setLoading(true);
       setLoadSequence(id);
@@ -221,10 +238,11 @@ export function TableView({ tab }: { tab: TableTab }) {
           setError(err);
         }
       } finally {
+        running.current.delete(loadId);
         if (id === seq.current) setLoading(false);
       }
     },
-    [table, tabId, updateTableView, setSaveNote, clearExport],
+    [table, tabId, updateTableView, setSaveNote, clearExport, cancelRunning],
   );
 
   useEffect(() => {
@@ -239,12 +257,10 @@ export function TableView({ tab }: { tab: TableTab }) {
   // Stop: the load's result is ignored and the server cancels its query; Retry loads it again.
   // A cancel that fails says so: the query may still be running.
   const stop = () => {
-    const request = lastReq.current;
-    if (!request) return;
     const id = ++seq.current;
     setLoading(false);
     setError({ kind: "query", message: STOPPED_MESSAGE });
-    api.cancelPage(request.req.table, request.loadId).catch((e) => {
+    cancelRunning().catch((e) => {
       console.error("cancel_page failed", e);
       // A Retry meanwhile owns the banner.
       if (id !== seq.current) return;
@@ -269,7 +285,7 @@ export function TableView({ tab }: { tab: TableTab }) {
     // Keep the reload pending until thaw. Its fetch updates the persisted view.
     if (updateAttempt !== null || seenNonce.current === reloadNonce) return;
     seenNonce.current = reloadNonce;
-    const r = lastReq.current?.req;
+    const r = lastReq.current;
     if (r) void load({ filter: r.filter ?? null, sort: r.sort ?? null, page: r.page }, true);
   }, [reloadNonce, load, updateAttempt]);
 
@@ -302,7 +318,7 @@ export function TableView({ tab }: { tab: TableTab }) {
     return t?.kind === "table" ? (t.reloadNonce ?? 0) : 0;
   };
   const retry = () => {
-    const r = lastReq.current?.req;
+    const r = lastReq.current;
     if (r) guardedLoad({ filter: r.filter ?? null, sort: r.sort ?? null, page: r.page });
   };
 

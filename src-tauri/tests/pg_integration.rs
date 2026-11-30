@@ -998,3 +998,82 @@ async fn overlapping_page_loads_stop_by_id_or_by_table() {
         d.close().await;
     }).await;
 }
+
+#[tokio::test]
+async fn navigation_excludes_classical_inheritance_sources_and_targets() {
+    for_each_pg(|p, pw| async move {
+        let url = common::url(&p, &pw);
+        common::exec(&url, "
+            CREATE TABLE fx.parent_key (id int PRIMARY KEY);
+            CREATE TABLE fx.parent_leaf () INHERITS (fx.parent_key);
+            CREATE TABLE fx.child_key (fk int REFERENCES fx.parent_key(id));
+            CREATE TABLE fx.source_key (fk int REFERENCES fx.users(id));
+            CREATE TABLE fx.source_leaf () INHERITS (fx.source_key);
+            INSERT INTO fx.parent_key VALUES (7);
+            INSERT INTO fx.parent_leaf VALUES (7);
+            INSERT INTO fx.child_key VALUES (7);
+            INSERT INTO fx.source_leaf VALUES (1000);").await;
+        let d = driver(&p, &pw).await;
+        for source in ["child_key", "source_key"] {
+            let req = page_req("fx", source, None, None, 0, 10);
+            assert_eq!(d.table_structure(&req.table).await.unwrap().foreign_keys.len(), 1);
+            assert!(d.fetch_page(&req).await.unwrap().foreign_keys.is_empty(), "{source}");
+        }
+        d.close().await;
+    }).await;
+}
+
+#[tokio::test]
+async fn navigation_excludes_visible_varchar_equality_overloads() {
+    for_each_pg(|mut p, pw| async move {
+        let url = common::url(&p, &pw);
+        common::exec(&url, "
+            CREATE TABLE fx.parent_key (id varchar PRIMARY KEY);
+            CREATE TABLE fx.child_key (fk varchar REFERENCES fx.parent_key(id));
+            INSERT INTO fx.parent_key VALUES ('a'), ('b');
+            INSERT INTO fx.child_key VALUES ('a');
+            CREATE FUNCTION fx.unrelated_eq(varchar, int) RETURNS boolean LANGUAGE sql IMMUTABLE AS 'SELECT true';
+            CREATE OPERATOR fx.= (LEFTARG = varchar, RIGHTARG = int, PROCEDURE = fx.unrelated_eq);").await;
+        p.startup_sql = Some("SET search_path TO fx, pg_catalog".into());
+        let d = driver(&p, &pw).await;
+        let req = page_req("fx", "child_key", None, None, 0, 10);
+        assert_eq!(d.fetch_page(&req).await.unwrap().foreign_keys.len(), 1);
+        for (left, right) in [("varchar", "varchar"), ("text", "varchar"), ("varchar", "text")] {
+            let ddl = format!("CREATE FUNCTION fx.alt_eq({left}, {right}) RETURNS boolean LANGUAGE sql IMMUTABLE AS 'SELECT true';
+                CREATE OPERATOR fx.= (LEFTARG = {left}, RIGHTARG = {right}, PROCEDURE = fx.alt_eq);");
+            common::exec(&url, &ddl).await;
+            let matches = d.fetch_page(&page_req("fx", "parent_key", Some("id = 'a'"), None, 0, 10)).await.unwrap();
+            assert_eq!(matches.rows.len(), 2, "{left}, {right}");
+            assert_eq!(d.table_structure(&req.table).await.unwrap().foreign_keys.len(), 1);
+            assert!(d.fetch_page(&req).await.unwrap().foreign_keys.is_empty(), "{left}, {right}");
+            common::exec(&url, &format!("DROP OPERATOR fx.= ({left}, {right}); DROP FUNCTION fx.alt_eq({left}, {right});")).await;
+        }
+        d.close().await;
+    }).await;
+}
+
+#[tokio::test]
+async fn navigation_follows_declared_partition_root_and_keeps_referencing_leaf() {
+    for_each_pg(|p, pw| async move {
+        let d = driver(&p, &pw).await;
+        if d.server_version().await.unwrap().starts_with("PostgreSQL 17") {
+            common::exec(&common::url(&p, &pw), "
+                CREATE TABLE fx.parent_key (id int PRIMARY KEY) PARTITION BY RANGE (id);
+                CREATE TABLE fx.parent_leaf PARTITION OF fx.parent_key DEFAULT;
+                CREATE TABLE fx.child_key (fk int REFERENCES fx.parent_key(id)) PARTITION BY RANGE (fk);
+                CREATE TABLE fx.child_leaf PARTITION OF fx.child_key DEFAULT;
+                CREATE TABLE fx.explicit_leaf_key (fk int REFERENCES fx.parent_leaf(id));").await;
+            for (source, target) in [("child_key", "parent_key"), ("child_leaf", "parent_key"), ("explicit_leaf_key", "parent_leaf")] {
+                let req = page_req("fx", source, None, None, 0, 10);
+                if source == "child_key" {
+                    let structure = d.table_structure(&req.table).await.unwrap();
+                    assert!(structure.foreign_keys.iter().any(|fk| fk.ref_table.name == "parent_leaf"));
+                }
+                let page = d.fetch_page(&req).await.unwrap();
+                let targets: Vec<_> = page.foreign_keys.iter().map(|fk| fk.ref_table.name.as_str()).collect();
+                assert_eq!(targets, [target], "{source}");
+            }
+        }
+        d.close().await;
+    }).await;
+}

@@ -95,6 +95,25 @@ describe("TableView Stop", () => {
     expect(screen.getAllByRole("button", { name: "Stop" })).toHaveLength(1);
   });
 
+  it.each(["failed", 0, 1] as const)("cancels a replaced load and retries an unresolved Stop (%s)", async (answer) => {
+    connectAs("postgres");
+    const log = vi.spyOn(console, "error").mockImplementation(() => {});
+    fetchPage.mockImplementation(() => new Promise(() => {}));
+    const { rerender } = render(<TableView tab={tab} />);
+    const first = fetchPage.mock.calls[0][1];
+    if (answer === "failed") cancelPage.mockRejectedValueOnce({ kind: "connection", message: "busy" });
+    else cancelPage.mockResolvedValueOnce(answer);
+    rerender(<TableView tab={{ ...tab, reloadNonce: 1 }} />);
+    await advance(1000);
+    const second = fetchPage.mock.calls[1][1];
+    expect(cancelPage.mock.calls).toEqual([[table, first]]);
+    fireEvent.click(stopButton()!);
+    await advance(0);
+    const outstanding = answer === 1 ? [second] : [first, second];
+    expect(cancelPage.mock.calls.slice(1)).toEqual(outstanding.map((id) => [table, id]));
+    log.mockRestore();
+  });
+
   it("no Stop on other kinds", async () => {
     connectAs("mysql");
     fetchPage.mockImplementation(() => new Promise(() => {}));
@@ -157,6 +176,7 @@ describe("TableView Stop", () => {
     fetchPage.mockResolvedValue(page());
     fireEvent.click(screen.getByRole("button", { name: "Retry" }));
     await advance(0);
+    expect(cancelPage).toHaveBeenCalledTimes(1);
     await act(async () => reject({ kind: "connection", message: "down" }));
     await advance(0);
     expect(screen.getByTestId("grid")).not.toBeNull();

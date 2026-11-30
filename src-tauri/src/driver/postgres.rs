@@ -541,9 +541,25 @@ JOIN pg_namespace n ON n.oid = c.relnamespace
 JOIN pg_class rc ON rc.oid = con.confrelid
 JOIN pg_namespace rn ON rn.oid = rc.relnamespace
 WHERE con.contype = 'f' AND n.nspname = $1 AND c.relname = $2
-  AND (NOT $3 OR NOT EXISTS (
-       SELECT 1 FROM pg_operator op WHERE op.oid = ANY(con.conpfeqop || con.conppeqop)
-         AND (op.oprnamespace <> 'pg_catalog'::regnamespace OR op.oprname <> '=' OR NOT pg_operator_is_visible(op.oid))))
+  AND (NOT $3 OR (
+       NOT EXISTS (SELECT 1 FROM pg_inherits i
+                   WHERE (i.inhparent = c.oid AND c.relkind <> 'p') OR (i.inhparent = rc.oid AND rc.relkind <> 'p'))
+       AND NOT EXISTS (SELECT 1 FROM pg_constraint parent
+                       WHERE parent.oid = con.conparentid AND parent.conrelid = c.oid AND parent.confrelid <> rc.oid)
+       AND NOT EXISTS (SELECT 1 FROM pg_operator op WHERE op.oid = ANY(con.conpfeqop || con.conppeqop)
+                       AND (op.oprnamespace <> 'pg_catalog'::regnamespace OR op.oprname <> '=' OR NOT pg_operator_is_visible(op.oid)))
+       -- varchar uses text equality for its FK. An operator with an exact varchar argument
+       -- can win when the quick filter instead compares a varchar column and a varchar bind.
+       AND NOT EXISTS (
+           SELECT 1 FROM pg_attribute a
+           JOIN pg_operator op ON a.atttypid IN (op.oprleft, op.oprright)
+           JOIN pg_type other ON other.oid = CASE WHEN op.oprleft = a.atttypid THEN op.oprright ELSE op.oprleft END
+           WHERE a.attrelid = rc.oid AND a.attnum = ANY(con.confkey) AND a.atttypid = 'pg_catalog.varchar'::regtype
+             AND op.oprname = '=' AND pg_operator_is_visible(op.oid)
+             -- Domain and polymorphic coercions need no pg_cast entry.
+             AND (other.oid = a.atttypid OR other.typtype IN ('d', 'p') OR EXISTS (
+                  SELECT 1 FROM pg_cast pc WHERE pc.castsource = a.atttypid AND pc.casttarget = other.oid AND pc.castcontext = 'i')))
+  ))
 ORDER BY con.conname";
 
 const SCHEMAS_SQL: &str = "
