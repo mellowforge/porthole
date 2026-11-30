@@ -845,3 +845,35 @@ async fn page_order_without_a_primary_key() {
     assert_eq!(view.0.len(), 250);
     assert_eq!(view.1, vec![true; 3]);
 }
+
+#[tokio::test]
+async fn table_page_exposes_foreign_keys() {
+    let (_dir, path) = sqlite_fixture();
+    setup(&path, "CREATE TABLE child (explicit REFERENCES USERS(ID), implicit REFERENCES USERS);");
+    let d = connect_sqlite(&sqlite_profile(&path, false)).await.unwrap();
+    for (table, columns) in [("orders", vec!["user_id"]), ("child", vec!["implicit", "explicit"])] {
+        let page = d.fetch_page(&page_req(table, None, None, 0, 100)).await.unwrap();
+        let json = serde_json::to_value(page).unwrap();
+        let fks = json["foreignKeys"].as_array().expect("page foreignKeys");
+        assert_eq!(fks.len(), columns.len());
+        for col in columns {
+            let fk = fks.iter().find(|fk| fk["columns"] == serde_json::json!([col])).unwrap();
+            assert_eq!(fk["refTable"], serde_json::json!({"schema":"main","name":"users"}));
+            assert_eq!(fk["refColumns"], serde_json::json!(["id"]));
+        }
+    }
+    d.close().await;
+}
+
+#[tokio::test]
+async fn foreign_keys_strict_any_filter_preserves_storage() {
+    let (_dir, path) = sqlite_fixture();
+    setup(&path, r#"CREATE TABLE mixed ("k`x" ANY PRIMARY KEY) STRICT; INSERT INTO mixed VALUES (5), ('5');"#);
+    let d = connect_sqlite(&sqlite_profile(&path, false)).await.unwrap();
+    for (filter, storage) in [("`k``x` = 5", "i"), ("`k``x` = '5'", "t")] {
+        let page = d.fetch_page(&page_req("mixed", Some(filter), None, 0, 100)).await.unwrap();
+        assert_eq!(page.cell_types.unwrap(), [storage]);
+        assert_eq!(page.matches, Some(RowCount::Exact(1)));
+    }
+    d.close().await;
+}

@@ -23,7 +23,7 @@ const KEYWORDS = new Set(["and", "or", "in", "is", "not", "null", "like"]);
 
 /** How a column name is written in a filter: backtick-quoted unless it is a plain, non-keyword identifier. */
 export function columnToken(name: string): string {
-  return PLAIN_IDENT.test(name) && !KEYWORDS.has(name.toLowerCase()) ? name : `\`${name}\``;
+  return PLAIN_IDENT.test(name) && !KEYWORDS.has(name.toLowerCase()) ? name : `\`${name.replace(/`/g, "``")}\``;
 }
 const IDENT_POSITION = /(^|\(\s*|\b(and|or)\s+)$/i;
 

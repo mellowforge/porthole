@@ -532,6 +532,7 @@ impl Driver for MongoDriver {
             None => None,
         };
         Ok(TablePage {
+            foreign_keys: Vec::new(),
             columns,
             primary_key: structure.primary_key.clone(),
             editing: structure.editing,

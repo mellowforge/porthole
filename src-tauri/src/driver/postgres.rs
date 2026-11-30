@@ -440,8 +440,10 @@ SELECT a.attname::text, t.typname::text, format_type(a.atttypid, a.atttypmod),
        NOT a.attnotnull, pg_get_expr(d.adbin, d.adrelid),
        EXISTS (SELECT 1 FROM pg_index i
                WHERE i.indrelid = c.oid AND i.indisprimary AND a.attnum = ANY(i.indkey)),
-       CASE t.typname WHEN 'bpchar' THEN 'bpchar' WHEN 'bit' THEN 'varbit'
-            WHEN '_bpchar' THEN 'bpchar[]' WHEN '_bit' THEN 'varbit[]'
+       CASE WHEN t.typnamespace <> 'pg_catalog'::regnamespace THEN
+                 t.typnamespace::regnamespace::text || '.' || quote_ident(t.typname)
+            WHEN t.typname = 'bpchar' THEN 'bpchar' WHEN t.typname = 'bit' THEN 'varbit'
+            WHEN t.typname = '_bpchar' THEN 'bpchar[]' WHEN t.typname = '_bit' THEN 'varbit[]'
             ELSE format_type(a.atttypid, NULL) END,
        a.attidentity = 'a' OR coalesce(to_jsonb(a) ->> 'attgenerated', '') = 's'
 FROM pg_class c
@@ -514,6 +516,8 @@ JOIN pg_class ic ON ic.oid = i.indexrelid
 WHERE n.nspname = $1 AND c.relname = $2
 ORDER BY i.indisprimary DESC, ic.relname";
 
+// Structure shows every declared key. A page can follow only a visible built-in equality
+// operator, both between parent and child and between the parent and a bound parent value.
 const FOREIGN_KEYS_SQL: &str = "
 SELECT con.conname::text,
        ARRAY(SELECT a.attname::text
@@ -531,6 +535,9 @@ JOIN pg_namespace n ON n.oid = c.relnamespace
 JOIN pg_class rc ON rc.oid = con.confrelid
 JOIN pg_namespace rn ON rn.oid = rc.relnamespace
 WHERE con.contype = 'f' AND n.nspname = $1 AND c.relname = $2
+  AND (NOT $3 OR NOT EXISTS (
+       SELECT 1 FROM pg_operator op WHERE op.oid = ANY(con.conpfeqop || con.conppeqop)
+         AND (op.oprnamespace <> 'pg_catalog'::regnamespace OR op.oprname <> '=' OR NOT pg_operator_is_visible(op.oid))))
 ORDER BY con.conname";
 
 const SCHEMAS_SQL: &str = "
@@ -775,6 +782,88 @@ impl PostgresDriver {
 }
 
 impl PostgresDriver {
+    async fn read_structure(&self, table: &TableRef, for_navigation: bool) -> AppResult<TableStructure> {
+        let rows = sqlx::query(COLUMNS_SQL)
+            .bind(&table.schema)
+            .bind(&table.name)
+            .fetch_all(&self.pool)
+            .await?;
+        if rows.is_empty() {
+            return Err(AppError::NotFound(format!("{}.{}", table.schema, table.name)));
+        }
+        let columns = decode_rows(&rows, |r| {
+            Ok(ColumnInfo {
+                name: r.try_get(0)?,
+                data_type: r.try_get(1)?,
+                full_type: r.try_get(2)?,
+                nullable: r.try_get(3)?,
+                default: r.try_get(4)?,
+                is_primary_key: r.try_get(5)?,
+                cast_type: r.try_get(6)?,
+                read_only: r.try_get(7)?,
+            })
+        })?;
+
+        let rows = sqlx::query(INDEXES_SQL)
+            .bind(&table.schema)
+            .bind(&table.name)
+            .fetch_all(&self.pool)
+            .await?;
+        let indexes = decode_rows(&rows, |r| {
+            Ok(IndexInfo {
+                name: r.try_get(0)?,
+                unique: r.try_get(1)?,
+                primary: r.try_get(2)?,
+                columns: r.try_get(3)?,
+                included: r.try_get(4)?,
+            })
+        })?;
+
+        let rows = sqlx::query(FOREIGN_KEYS_SQL)
+            .bind(&table.schema)
+            .bind(&table.name)
+            .bind(for_navigation)
+            .fetch_all(&self.pool)
+            .await?;
+        let foreign_keys = decode_rows(&rows, |r| {
+            Ok(ForeignKeyInfo {
+                name: r.try_get(0)?,
+                columns: r.try_get(1)?,
+                ref_table: TableRef { schema: r.try_get(2)?, name: r.try_get(3)? },
+                ref_columns: r.try_get(4)?,
+            })
+        })?;
+
+        let row = sqlx::query(KEY_SQL)
+            .bind(&table.schema)
+            .bind(&table.name)
+            .fetch_one(&self.pool)
+            .await?;
+        let relkind: String = row.try_get(0)?;
+        let primary_key: Vec<String> = row.try_get(1)?;
+        let relation = match relkind.as_str() {
+            "p" => RelationKind::Partitioned,
+            "f" => RelationKind::Foreign,
+            "v" => RelationKind::View,
+            "m" => RelationKind::Materialized,
+            _ => RelationKind::Table,
+        };
+        let is_float_key = primary_key.iter().any(|k| {
+            columns.iter().any(|c| &c.name == k && matches!(c.data_type.as_str(), "float4" | "float8"))
+        });
+        let editing = if matches!(relation, RelationKind::View | RelationKind::Materialized) {
+            Editing::View
+        } else if primary_key.is_empty() {
+            Editing::NoPrimaryKey
+        } else if is_float_key {
+            Editing::FloatKey
+        } else {
+            Editing::Allowed
+        };
+
+        Ok(TableStructure { columns, primary_key, relation, editing, indexes, foreign_keys })
+    }
+
     /// Runs a `count(*)` query under `statement_timeout`; `None` when it times out.
     async fn bounded_count(&self, sql: String, params: &[String]) -> sqlx::Result<Option<u64>> {
         let mut tx = self.pool.begin().await?;
@@ -890,90 +979,13 @@ impl Driver for PostgresDriver {
     }
 
     async fn table_structure(&self, table: &TableRef) -> AppResult<TableStructure> {
-        let rows = sqlx::query(COLUMNS_SQL)
-            .bind(&table.schema)
-            .bind(&table.name)
-            .fetch_all(&self.pool)
-            .await?;
-        if rows.is_empty() {
-            return Err(AppError::NotFound(format!("{}.{}", table.schema, table.name)));
-        }
-        let columns = decode_rows(&rows, |r| {
-            Ok(ColumnInfo {
-                name: r.try_get(0)?,
-                data_type: r.try_get(1)?,
-                full_type: r.try_get(2)?,
-                nullable: r.try_get(3)?,
-                default: r.try_get(4)?,
-                is_primary_key: r.try_get(5)?,
-                cast_type: r.try_get(6)?,
-                read_only: r.try_get(7)?,
-            })
-        })?;
-
-        let rows = sqlx::query(INDEXES_SQL)
-            .bind(&table.schema)
-            .bind(&table.name)
-            .fetch_all(&self.pool)
-            .await?;
-        let indexes = decode_rows(&rows, |r| {
-            Ok(IndexInfo {
-                name: r.try_get(0)?,
-                unique: r.try_get(1)?,
-                primary: r.try_get(2)?,
-                columns: r.try_get(3)?,
-                included: r.try_get(4)?,
-            })
-        })?;
-
-        let rows = sqlx::query(FOREIGN_KEYS_SQL)
-            .bind(&table.schema)
-            .bind(&table.name)
-            .fetch_all(&self.pool)
-            .await?;
-        let foreign_keys = decode_rows(&rows, |r| {
-            Ok(ForeignKeyInfo {
-                name: r.try_get(0)?,
-                columns: r.try_get(1)?,
-                ref_table: TableRef { schema: r.try_get(2)?, name: r.try_get(3)? },
-                ref_columns: r.try_get(4)?,
-            })
-        })?;
-
-        let row = sqlx::query(KEY_SQL)
-            .bind(&table.schema)
-            .bind(&table.name)
-            .fetch_one(&self.pool)
-            .await?;
-        let relkind: String = row.try_get(0)?;
-        let primary_key: Vec<String> = row.try_get(1)?;
-        let relation = match relkind.as_str() {
-            "p" => RelationKind::Partitioned,
-            "f" => RelationKind::Foreign,
-            "v" => RelationKind::View,
-            "m" => RelationKind::Materialized,
-            _ => RelationKind::Table,
-        };
-        let is_float_key = primary_key.iter().any(|k| {
-            columns.iter().any(|c| &c.name == k && matches!(c.data_type.as_str(), "float4" | "float8"))
-        });
-        let editing = if matches!(relation, RelationKind::View | RelationKind::Materialized) {
-            Editing::View
-        } else if primary_key.is_empty() {
-            Editing::NoPrimaryKey
-        } else if is_float_key {
-            Editing::FloatKey
-        } else {
-            Editing::Allowed
-        };
-
-        Ok(TableStructure { columns, primary_key, relation, editing, indexes, foreign_keys })
+        self.read_structure(table, false).await
     }
 
     async fn fetch_page(&self, req: &PageRequest) -> AppResult<TablePage> {
         // Registered first, so Stop during the structure lookup still stops the load.
         let load = PageLoad::register(&self.page_loads, &req.table);
-        let structure = self.table_structure(&req.table).await?;
+        let structure = self.read_structure(&req.table, true).await?;
         let (key_names, editing) = (structure.primary_key.clone(), structure.editing);
         let d = &self.dialect;
         let from = from_clause(d, &req.table);
@@ -1026,7 +1038,10 @@ impl Driver for PostgresDriver {
             Some(w) => Some(self.filtered_count(&from, w, &params).await?),
             None => None,
         };
-        Ok(TablePage { columns, primary_key: key_names, editing, rows, total, matches, elapsed_ms, cell_types: None, unstable_order })
+        Ok(TablePage {
+            foreign_keys: structure.foreign_keys, columns, primary_key: key_names, editing,
+            rows, total, matches, elapsed_ms, cell_types: None, unstable_order,
+        })
     }
 
     /// Marks every load of `table` stopped (none sends another query) and cancels on the server

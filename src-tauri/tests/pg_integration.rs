@@ -889,3 +889,54 @@ async fn stopping_a_page_waiting_on_a_lock_in_its_tiebreak_sends_no_row_query() 
     })
     .await;
 }
+
+#[tokio::test]
+async fn table_page_exposes_foreign_keys() {
+    for_each_pg(|p, pw| async move {
+        let d = driver(&p, &pw).await;
+        let orders = d.fetch_page(&page_req("fx", "orders", None, None, 0, 100)).await.unwrap();
+        let page = serde_json::to_value(orders).unwrap();
+        let fk = &page["foreignKeys"][0];
+        assert_eq!(fk["columns"], serde_json::json!(["user_id"]));
+        assert_eq!(fk["refTable"], serde_json::json!({"schema":"fx","name":"users"}));
+        assert_eq!(fk["refColumns"], serde_json::json!(["id"]));
+        let users = d.fetch_page(&page_req("fx", "users", Some("id = 2"), None, 0, 100)).await.unwrap();
+        assert_eq!(users.matches, Some(RowCount::Exact(1)));
+        assert_eq!(users.rows[0][0].as_deref(), Some("2"));
+        d.close().await;
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn foreign_keys_distinguish_a_visible_user_type_named_uuid() {
+    for_each_pg(|mut p, pw| async move {
+        common::exec(&common::url(&p, &pw),
+            "CREATE DOMAIN fx.uuid AS text; CREATE TABLE fx.domain_key (id fx.uuid PRIMARY KEY, builtin pg_catalog.uuid);").await;
+        p.startup_sql = Some("SET search_path TO fx, pg_catalog".into());
+        let d = driver(&p, &pw).await;
+        let page = d.fetch_page(&page_req("fx", "domain_key", None, None, 0, 10)).await.unwrap();
+        assert_eq!(page.columns[0].cast_type, "fx.uuid");
+        assert_eq!(page.columns[1].cast_type, "pg_catalog.uuid");
+        d.close().await;
+    }).await;
+}
+
+#[tokio::test]
+async fn foreign_keys_keep_custom_comparators_in_structure_only() {
+    for_each_pg(|p, pw| async move {
+        common::exec(&common::url(&p, &pw), "
+            CREATE OPERATOR fx.=== (LEFTARG = int4, RIGHTARG = int4, PROCEDURE = int4eq);
+            CREATE OPERATOR CLASS fx.int_ops FOR TYPE int4 USING btree AS
+                OPERATOR 1 <, OPERATOR 2 <=, OPERATOR 3 fx.===, OPERATOR 4 >=, OPERATOR 5 >,
+                FUNCTION 1 btint4cmp(int4, int4);
+            CREATE TABLE fx.parent_key (id int4);
+            CREATE UNIQUE INDEX ON fx.parent_key (id fx.int_ops);
+            CREATE TABLE fx.child_key (pid int4 REFERENCES fx.parent_key(id));").await;
+        let d = driver(&p, &pw).await;
+        let req = page_req("fx", "child_key", None, None, 0, 10);
+        assert_eq!(d.table_structure(&req.table).await.unwrap().foreign_keys.len(), 1);
+        assert!(d.fetch_page(&req).await.unwrap().foreign_keys.is_empty());
+        d.close().await;
+    }).await;
+}

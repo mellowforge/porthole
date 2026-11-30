@@ -490,6 +490,8 @@ pub enum RowCount {
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
 #[serde(rename_all = "camelCase")]
 pub struct TablePage {
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub foreign_keys: Vec<ForeignKeyInfo>,
     pub columns: Vec<ColumnInfo>,
     pub primary_key: Vec<String>,
     pub editing: Editing,
@@ -819,6 +821,7 @@ mod tests {
     #[test]
     fn postgres_payloads_have_no_cell_types() {
         let page = TablePage {
+            foreign_keys: Vec::new(),
             columns: vec![],
             primary_key: vec![],
             editing: Editing::Allowed,
@@ -873,6 +876,7 @@ mod tests {
     #[test]
     fn page_order_flag_is_left_out_unless_set() {
         let page = TablePage {
+            foreign_keys: Vec::new(),
             columns: vec![],
             primary_key: vec![],
             editing: Editing::NoPrimaryKey,
@@ -885,8 +889,10 @@ mod tests {
         };
         let v = serde_json::to_value(&page).unwrap();
         assert!(v.get("unstableOrder").is_none(), "{v}");
+        assert!(v.get("foreignKeys").is_none(), "{v}");
         let back: TablePage = serde_json::from_value(v).unwrap();
         assert!(!back.unstable_order);
+        assert!(back.foreign_keys.is_empty());
         let unstable = serde_json::to_value(TablePage { unstable_order: true, ..page }).unwrap();
         assert_eq!(unstable["unstableOrder"], serde_json::json!(true));
     }

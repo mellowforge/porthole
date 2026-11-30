@@ -85,7 +85,9 @@ struct XColumn {
 fn table_columns(c: &Connection, table: &TableRef) -> ReadResult<Vec<XColumn>> {
     let all = rows(
         c,
-        "SELECT name, type, \"notnull\", dflt_value, pk, hidden FROM pragma_table_xinfo(?1, ?2) ORDER BY cid",
+        "SELECT name, type, \"notnull\", dflt_value, pk, hidden, \
+                type = 'ANY' COLLATE NOCASE AND EXISTS (SELECT 1 FROM pragma_table_list(?1) WHERE schema = ?2 AND strict) \
+         FROM pragma_table_xinfo(?1, ?2) ORDER BY cid",
         params![table.name, table.schema],
         |r| {
             let declared: Option<String> = r.get(1)?;
@@ -98,7 +100,8 @@ fn table_columns(c: &Connection, table: &TableRef) -> ReadResult<Vec<XColumn>> {
                     info: ColumnInfo {
                         name: r.get(0)?,
                         data_type: declared.to_lowercase(),
-                        cast_type: affinity(&declared).to_string(),
+                        // STRICT ANY preserves the storage class, including numeric-looking text.
+                        cast_type: if r.get::<_, bool>(6)? { "blob" } else { affinity(&declared) }.into(),
                         full_type: declared,
                         nullable: r.get::<_, i64>(2)? == 0,
                         default: r.get(3)?,
@@ -151,9 +154,17 @@ struct ForeignKeyRows {
 }
 
 fn foreign_keys(c: &Connection, table: &TableRef) -> ReadResult<Vec<ForeignKeyInfo>> {
+    let sql = format!(
+        r#"SELECT fk.id, coalesce(m.name, fk."table"), fk."from", coalesce(p.name, fk."to")
+           FROM pragma_foreign_key_list(?1, ?2) fk
+           LEFT JOIN {} m ON m.type = 'table' AND m.name = fk."table" COLLATE NOCASE
+           LEFT JOIN pragma_table_xinfo(m.name, ?2) p ON p.name = fk."to" COLLATE NOCASE
+           ORDER BY fk.id, fk.seq"#,
+        master(&table.schema),
+    );
     let list = rows(
         c,
-        "SELECT id, \"table\", \"from\", \"to\" FROM pragma_foreign_key_list(?1, ?2) ORDER BY id, seq",
+        &sql,
         params![table.name, table.schema],
         |r| Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?, r.get::<_, String>(2)?, r.get::<_, Option<String>>(3)?)),
     )?;

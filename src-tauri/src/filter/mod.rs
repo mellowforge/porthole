@@ -108,6 +108,10 @@ fn lex(input: &str) -> AppResult<Vec<Token>> {
                 loop {
                     match chars.get(i) {
                         None => return err("Unclosed backtick name", start),
+                        Some('`') if chars.get(i + 1) == Some(&'`') => {
+                            s.push('`');
+                            i += 2;
+                        }
                         Some('`') => {
                             i += 1;
                             break;
@@ -380,6 +384,7 @@ mod tests {
 
     #[test]
     fn backtick_ident() {
+        assert_eq!(parse("`a``b` = 0").unwrap(), cmp("a`b", 0, CmpOp::Eq, n("0")));
         assert_eq!(parse("`Order Id` >= 10.5").unwrap(), cmp("Order Id", 0, CmpOp::Ge, n("10.5")));
     }
 

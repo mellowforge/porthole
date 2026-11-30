@@ -633,6 +633,17 @@ impl Driver for MysqlDriver {
         if built.where_sql.is_some() {
             filter_warnings(&mut conn).await?;
         }
+        // A narrowed result character set can silently turn a key into another row's "?".
+        let mut foreign_keys = structure.foreign_keys;
+        if !foreign_keys.is_empty() {
+            let utf8: Option<u8> = conn.query_first(
+                "SELECT COALESCE(@@character_set_results = 'utf8mb4', 0) AND \
+                 @@character_set_client = 'utf8mb4' AND @@character_set_connection = 'utf8mb4'",
+            ).await.map_err(query_error)?;
+            if utf8 != Some(1) {
+                foreign_keys.clear();
+            }
+        }
         drop(conn);
 
         let total = self.total_count(&req.table, &built.from).await?;
@@ -641,6 +652,7 @@ impl Driver for MysqlDriver {
             None => None,
         };
         Ok(TablePage {
+            foreign_keys,
             columns: structure.columns,
             primary_key: structure.primary_key,
             editing: structure.editing,
