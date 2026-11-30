@@ -64,6 +64,10 @@ pub(crate) fn validate(profile: &ConnectionProfile) -> AppResult<()> {
     {
         return Err(error("Choose an SSH private key file."));
     }
+    #[cfg(not(target_os = "macos"))]
+    if matches!(ssh.auth, SshAuth::Agent { provider: Some(_) }) {
+        return Err(error("Choose another SSH authentication method. The 1Password SSH agent option is available on macOS."));
+    }
     Ok(())
 }
 
@@ -136,6 +140,14 @@ fn load_key(path: &Path, passphrase: Option<&str>) -> AppResult<PrivateKey> {
     }
 }
 
+#[cfg(unix)]
+async fn connect_one_password_agent(home: &Path) -> AppResult<AgentClient<tokio::net::UnixStream>> {
+    let socket = home.join("Library/Group Containers/2BUA8C4S2C.com.1password/t/agent.sock");
+    AgentClient::connect_uds(socket).await.map_err(|_| {
+        error("Couldn't connect to the 1Password SSH agent. Open 1Password and enable its SSH agent.")
+    })
+}
+
 async fn authenticate(
     session: &mut Handle<HostVerifier>,
     ssh: &SshConfig,
@@ -158,11 +170,18 @@ async fn authenticate(
                 ));
             }
         }
-        SshAuth::Agent => {
+        SshAuth::Agent { provider } => {
             #[cfg(unix)]
-            let mut agent = AgentClient::connect_env().await.map_err(|_| {
-                error("Couldn't connect to the SSH agent. Check that SSH_AUTH_SOCK points to a running agent.")
-            })?;
+            let mut agent = if provider.is_some() {
+                let home = std::env::var_os("HOME")
+                    .filter(|home| !home.is_empty())
+                    .ok_or_else(|| error("Couldn't find the home directory to locate the 1Password SSH agent."))?;
+                connect_one_password_agent(Path::new(&home)).await?
+            } else {
+                AgentClient::connect_env().await.map_err(|_| {
+                    error("Couldn't connect to the SSH agent. Check that SSH_AUTH_SOCK points to a running agent.")
+                })?
+            };
             #[cfg(windows)]
             let mut agent = timeout(
                 Duration::from_secs(2),
@@ -181,6 +200,9 @@ async fn authenticate(
                 .await
                 .map_err(|_| error("Couldn't read the SSH agent's keys."))?;
             if identities.is_empty() {
+                if provider.is_some() {
+                    return Err(error("The 1Password SSH agent has no keys. Check which SSH keys are available to the agent in 1Password."));
+                }
                 return Err(error(
                     "The SSH agent has no keys. Load a key into the agent or choose a private key file.",
                 ));
@@ -204,6 +226,22 @@ async fn authenticate(
         }
     }
     Ok(())
+}
+
+#[cfg(all(test, target_os = "macos"))]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn connects_to_the_1password_socket_in_the_users_home() {
+        let home = tempfile::tempdir_in("/tmp").unwrap();
+        let socket_dir = home.path().join("Library/Group Containers/2BUA8C4S2C.com.1password/t");
+        std::fs::create_dir_all(&socket_dir).unwrap();
+        let listener = UnixListener::bind(socket_dir.join("agent.sock")).unwrap();
+
+        let _client = connect_one_password_agent(home.path()).await.unwrap();
+        timeout(Duration::from_secs(1), listener.accept()).await.unwrap().unwrap();
+    }
 }
 
 async fn rsa_hash(session: &Handle<HostVerifier>, rsa: bool) -> AppResult<Option<HashAlg>> {

@@ -88,6 +88,8 @@ Passwords are stored in the macOS Keychain under the service `io.github.mellowfo
 
 Enter the database host and port as reachable from the bastion. Open **SSH tunnel**, enable it, and enter the bastion’s address and SSH username. Select **SSH agent** to use the agent available to Porthole via `SSH_AUTH_SOCK`, or choose a private key file. With an encrypted key, you can enter its passphrase when prompted and optionally remember it in Keychain.
 
+On macOS, enable the SSH agent in 1Password and select **1Password SSH agent** in Porthole. Approve the signing request in 1Password if prompted. The private key stays in 1Password.
+
 Use **Test connection** to verify the setup. On first contact, compare the bastion’s SHA-256 fingerprint with the one supplied by your administrator. Porthole remembers the approved fingerprint. If it changes, verify the replacement with your administrator before entering it in the confirmation prompt. Database SSL/TLS settings still apply to the database connection through the tunnel.
 
 ## Building from source

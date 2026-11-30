@@ -93,8 +93,17 @@ pub struct SshConfig {
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
 #[serde(tag = "method", rename_all = "camelCase", rename_all_fields = "camelCase")]
 pub enum SshAuth {
-    Agent,
+    Agent {
+        #[serde(skip_serializing_if = "Option::is_none")]
+        provider: Option<SshAgentProvider>,
+    },
     KeyFile { private_key_path: String },
+}
+
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub enum SshAgentProvider {
+    OnePassword,
 }
 
 #[derive(Deserialize, Default)]
@@ -580,6 +589,17 @@ mod tests {
 
     const STORED_PG: &str = r#"{"id":"c1","name":"Local","kind":"postgres","environment":"local","defaultSchema":null,"connectTimeoutSecs":10,"readOnly":false,"startupSql":null,"transport":"network","host":"localhost","port":5432,"user":"app","database":"app_dev","sslMode":"prefer","sslRootCert":null}"#;
     const STORED_MYSQL: &str = r#"{"id":"c2","name":"My","kind":"mysql","environment":"staging","defaultSchema":"shop","connectTimeoutSecs":5,"readOnly":true,"startupSql":"SET x=1","transport":"network","host":"db","port":3306,"user":"root","database":"shop","sslMode":"require","sslRootCert":"/ca.pem"}"#;
+
+    #[test]
+    fn ssh_agent_profiles_round_trip_with_or_without_a_provider() {
+        for json in [
+            serde_json::json!({ "method": "agent" }),
+            serde_json::json!({ "method": "agent", "provider": "onePassword" }),
+        ] {
+            let auth: SshAuth = serde_json::from_value(json.clone()).unwrap();
+            assert_eq!(serde_json::to_value(auth).unwrap(), json);
+        }
+    }
 
     #[test]
     fn old_profile_json_without_auth_source_loads() {

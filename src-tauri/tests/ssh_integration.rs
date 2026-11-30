@@ -213,7 +213,7 @@ async fn forwards_database_operations_and_preserves_tls() {
         let Transport::Network(target) = &mut profile.transport else {
             unreachable!()
         };
-        target.ssh.as_mut().unwrap().auth = SshAuth::Agent;
+        target.ssh.as_mut().unwrap().auth = SshAuth::Agent { provider: None };
         let other_window = open(&db, &profile, &direct, None).await.unwrap();
         assert!(!other_window.server_version().await.unwrap().is_empty());
         let schema = if postgres { "public" } else { "app_test" };
