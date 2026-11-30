@@ -1,9 +1,9 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
-vi.mock("../api/tauri", () => ({ saveTabState: vi.fn(), loadTabState: vi.fn(), applyChanges: vi.fn() }));
+vi.mock("../api/tauri", () => ({ saveTabState: vi.fn(), saveUpdateTabs: vi.fn(), loadTabState: vi.fn(), applyChanges: vi.fn() }));
 
 import * as api from "../api/tauri";
-import { discardStoredTabs, flushTabState, onTabStatePendingChange, restoreTabs, RESTORE_NOTE, serializeTabs, startTabPersistence, tabStatePending, tabsNotSaved } from "./persist";
+import { discardStoredTabs, flushTabState, flushUpdateTabs, onTabStatePendingChange, restoreTabs, RESTORE_NOTE, serializeTabs, startTabPersistence, tabStatePending, tabsNotSaved } from "./persist";
 import { addInsert, emptyPending, setCell, setInsertCell, toggleDelete } from "../table/pending";
 import type { RowTypes } from "../table/pending";
 import { useApp } from "./store";
@@ -364,5 +364,34 @@ describe("query tab database", () => {
   it("a stored tab without the field restores with null", () => {
     const json = JSON.stringify({ v: 1, activeTabId: "q1", tabs: [base] });
     expect((restoreTabs(json, null).tabs[0] as QueryTab).database).toBeNull();
+  });
+});
+
+describe("final update snapshot", () => {
+  const workspace = () => useApp.setState({ screen: "workspace", active: { profile: { id: "c1" } } as never, tabs: [q()] });
+
+  it("drains an older write before committing the frozen draft even after an ordinary save", async () => {
+    workspace();
+    let finish!: () => void;
+    vi.mocked(api.saveTabState).mockImplementationOnce(() => new Promise<void>((resolve) => { finish = resolve; }));
+    const old = flushTabState();
+    useApp.setState({ tabs: [q({ sql: "final draft" })] });
+    vi.mocked(api.saveUpdateTabs).mockResolvedValue("committed");
+    const final = flushUpdateTabs();
+    expect(api.saveUpdateTabs).not.toHaveBeenCalled();
+    finish();
+    await Promise.all([old, final]);
+    expect(api.saveUpdateTabs).toHaveBeenCalledWith("c1", expect.stringContaining("final draft"));
+  });
+
+  it("refuses non-owner drafts, failed restores and storage errors", async () => {
+    workspace();
+    vi.mocked(api.saveUpdateTabs).mockResolvedValue("notOwner");
+    await expect(flushUpdateTabs()).rejects.toThrow(/another window/i);
+    useApp.setState({ tabsSaveBlocked: true });
+    await expect(flushUpdateTabs()).rejects.toThrow(/restore/i);
+    useApp.setState({ tabsSaveBlocked: false });
+    vi.mocked(api.saveUpdateTabs).mockRejectedValue(new Error("disk full"));
+    await expect(flushUpdateTabs()).rejects.toThrow("disk full");
   });
 });

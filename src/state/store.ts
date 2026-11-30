@@ -251,7 +251,15 @@ export function loadFields(schema: string, collection: string): Promise<string[]
   return load;
 }
 
-export type LeaveReason = "closeTab" | "switch" | "edit" | "window" | "quit" | "reload" | "retarget";
+// Includes the frontend hydration/transition after its native commands have returned.
+let workspaceWork = 0;
+export function workspaceBusy() { return workspaceWork > 0; }
+export async function trackWorkspaceWork<T>(work: () => Promise<T>): Promise<T> {
+  workspaceWork++;
+  try { return await work(); } finally { workspaceWork--; }
+}
+
+export type LeaveReason = "update" | "closeTab" | "switch" | "edit" | "window" | "quit" | "reload" | "retarget";
 export type LeaveChoice = "commit" | "rollback" | "save" | "discard" | "cancel";
 export interface LeaveRequest {
   reason: LeaveReason;
@@ -287,6 +295,8 @@ export const quitNeedsAsk = (s: Pick<AppState, "screen" | "tabs" | "leave">): bo
       s.tabs.some((t) => t.kind === "table" && t.saving === true)));
 
 export interface AppState {
+  updateAttempt: number | null;
+  updateInstalling: boolean;
   screen: "connections" | "workspace";
   connections: ConnectionProfile[];
   loadError: string | null;
@@ -389,6 +399,8 @@ export interface AppState {
 }
 
 export const useApp = create<AppState>((set, get) => ({
+  updateAttempt: null,
+  updateInstalling: false,
   screen: "connections",
   connections: [],
   loadError: null,
@@ -542,8 +554,8 @@ export const useApp = create<AppState>((set, get) => ({
       } catch (e) {
         // Replaced meanwhile (quit / window close): a failed COMMIT is shown by that prompt instead.
         if (get().leave !== leave) return;
-        if (commit) {
-          // Only a failed COMMIT keeps the prompt: nothing may be lost silently.
+        if (commit || leave.reason === "update") {
+          // During update a failed rollback also requires an explicit retry or cancel: nothing may be lost silently.
           txEndErrors.delete(t.id);
           set({ leaveError: errorMessage(e) });
           return;
@@ -554,6 +566,10 @@ export const useApp = create<AppState>((set, get) => ({
       // Replaced meanwhile (quit / window close): its `then` supersedes this one. Also advanced by
       // the tab's new state when it was the last open one.
       if (get().leave !== leave) return;
+    }
+    if (leave.reason === "update" && get().tabs.some(t => leave.tabIds.includes(t.id) && hasOpenTx(t))) {
+      set({ leaveError: "The transaction is still open. Try again or cancel the update." });
+      return;
     }
     closeLeave();
     leave.then();
@@ -572,7 +588,7 @@ export const useApp = create<AppState>((set, get) => ({
     set({ screen: "connections", selectedConnectionId: selectId ?? null, historyOpen: false });
   },
 
-  connectTo: async (id, sshAttempt) => {
+  connectTo: (id, sshAttempt) => trackWorkspaceWork(async () => {
     const info = await (sshAttempt ? api.connect(id, sshAttempt) : api.connect(id));
     let tree: SchemaTree;
     try {
@@ -624,7 +640,7 @@ export const useApp = create<AppState>((set, get) => ({
       tabsSaveBlocked: blocked, tabsNotice,
     });
     void ensureCompletion(null, info.schema);
-  },
+  }),
 
   loadSavedQueries: async () => {
     const connectionId = get().active?.profile?.id;
@@ -647,7 +663,7 @@ export const useApp = create<AppState>((set, get) => ({
     get().newQueryTab({ title: q.name, sql: q.sql, savedQueryId: q.id, savedSql: q.sql, params: q.lastParams });
   },
 
-  saveQueryTab: async (tabId, name) => {
+  saveQueryTab: (tabId, name) => trackWorkspaceWork(async () => {
     const tab = get().tabs.find((t) => t.id === tabId);
     const connectionId = get().active?.profile?.id;
     if (tab?.kind !== "query" || !connectionId) return;
@@ -670,16 +686,16 @@ export const useApp = create<AppState>((set, get) => ({
       get().updateQueryTab(tabId, { savedQueryId: saved.id, title: trimmed, savedSql: sql });
     }
     await get().loadSavedQueries();
-  },
+  }),
 
-  renameSavedQuery: async (id, name) => {
+  renameSavedQuery: (id, name) => trackWorkspaceWork(async () => {
     const q = get().savedQueries.find((x) => x.id === id);
     const trimmed = name.trim();
     if (!q || !trimmed || trimmed === q.name) return;
     await api.saveQuery({ ...q, name: trimmed });
     set((s) => ({ tabs: s.tabs.map((t) => (t.kind === "query" && t.savedQueryId === id ? { ...t, title: trimmed } : t)) }));
     await get().loadSavedQueries();
-  },
+  }),
 
   duplicateSavedQuery: async (id) => {
     const q = get().savedQueries.find((x) => x.id === id);
@@ -688,13 +704,13 @@ export const useApp = create<AppState>((set, get) => ({
     await get().loadSavedQueries();
   },
 
-  deleteSavedQuery: async (id) => {
+  deleteSavedQuery: (id) => trackWorkspaceWork(async () => {
     await api.deleteSavedQuery(id);
     set((s) => ({
       tabs: s.tabs.map((t) => (t.kind === "query" && t.savedQueryId === id ? { ...t, savedQueryId: null, savedSql: null } : t)),
     }));
     await get().loadSavedQueries();
-  },
+  }),
 
   setSchema: async (schema) => {
     try {

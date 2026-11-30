@@ -11,7 +11,7 @@ import { DataGrid } from "./DataGrid";
 import { FilterBar } from "./FilterBar";
 import { formatCount, nextSort, PAGE_SIZE } from "./gridModel";
 import { StructureView } from "./StructureView";
-import { errorMessage, type TableTab, type TableViewState, useApp } from "../state/store";
+import { errorMessage, trackWorkspaceWork, type TableTab, type TableViewState, useApp } from "../state/store";
 import { PendingBar } from "./PendingBar";
 import { counts, toChangeSet } from "./pending";
 import { saveConfirmCopy, SqlPreview } from "./SqlPreview";
@@ -115,7 +115,7 @@ export function TableView({ tab }: { tab: TableTab }) {
     busy.current = true;
     setSaving(true);
     try {
-      await f();
+      await trackWorkspaceWork(f);
     } finally {
       busy.current = false;
       setSaving(false);

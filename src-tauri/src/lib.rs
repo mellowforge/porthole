@@ -22,6 +22,8 @@ pub mod sqltext;
 mod ssh;
 #[cfg(target_os = "macos")]
 mod updater;
+#[cfg(target_os = "macos")]
+mod restart;
 pub mod windows;
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
@@ -31,6 +33,10 @@ pub fn run() {
         .plugin(tauri_plugin_dialog::init())
         .menu(menu::build)
         .on_menu_event(|app, event| {
+            #[cfg(target_os = "macos")]
+            if event.id() == menu::UPDATE_ID {
+                updater::workflow::start(app, true);
+            }
             if event.id() == menu::QUIT_ID {
                 // Each window asks about its open transactions and unsaved edits in turn.
                 windows::start_quit(app);
@@ -38,10 +44,30 @@ pub fn run() {
                 windows::open_in_background(app);
             }
         })
+        .on_page_load(|webview, payload| {
+            #[cfg(target_os = "macos")]
+            if matches!(payload.event(), tauri::webview::PageLoadEvent::Started)
+                && let Some(s) = webview.try_state::<restart::Restart>()
+            {
+                s.window_gone(webview.label());
+            }
+            #[cfg(not(target_os = "macos"))]
+            let _ = (webview, payload);
+        })
         .on_window_event(|window, event| {
+            #[cfg(target_os = "macos")]
+            if let tauri::WindowEvent::CloseRequested { api, .. } = event
+                && restart::pending(window.app_handle())
+            {
+                api.prevent_close();
+            }
             if let tauri::WindowEvent::Destroyed = event {
                 let app = window.app_handle().clone();
                 let label = window.label().to_string();
+                #[cfg(target_os = "macos")]
+                if let Some(s) = app.try_state::<restart::Restart>() {
+                    s.window_gone(&label);
+                }
                 // A quit waiting on this window moves on without it.
                 windows::act(&app, app.state::<windows::QuitSequence>().window_gone(&label));
                 // Taken now, before ⇧⌘N can reuse the label and connect: a cleanup that
@@ -59,10 +85,15 @@ pub fn run() {
         })
         .setup(|app| {
             #[cfg(target_os = "macos")]
-            updater::register(app.handle())?;
+            {
+                updater::register(app.handle())?;
+                if updater::is_enabled(app.handle()) {
+                    app.manage(restart::Restart::default());
+                }
+            }
             let dir = app.path().app_data_dir()?;
             std::fs::create_dir_all(&dir)?;
-            if let Some(parent) = dir.parent() {
+            if let Some(parent) = dir.parent().filter(|_| app.config().identifier == "io.github.mellowforge.porthole") {
                 let legacy_dir = parent.join(legacy::LEGACY_IDENTIFIER);
                 // Stops the launch: opening the database now would create an empty one,
                 // and the copy would never run again. The next launch retries.
@@ -106,6 +137,12 @@ pub fn run() {
             commands::list_history,
             commands::load_tab_state,
             commands::save_tab_state,
+            #[cfg(target_os = "macos")]
+            commands::save_update_tabs,
+            #[cfg(target_os = "macos")]
+            restart::update_reply,
+            #[cfg(target_os = "macos")]
+            restart::update_window_idle,
             commands::release_tab_state,
             commands::run_query,
             commands::cancel_query,
@@ -131,8 +168,12 @@ pub fn run() {
             // Dock ▸ Quit, logout and restart ask before quitting, as ⌘Q does.
             #[cfg(target_os = "macos")]
             tauri::RunEvent::Ready => {
+                updater::workflow::start(_app, false);
                 let app = _app.clone();
                 macos_quit::install(move || {
+                    if restart::pending(&app) {
+                        return macos_quit::Reply::Cancel;
+                    }
                     if windows::quit_needs_no_prompt(&app) {
                         return macos_quit::Reply::Now;
                     }
@@ -141,6 +182,8 @@ pub fn run() {
                     macos_quit::Reply::Cancel
                 });
             }
+            #[cfg(target_os = "macos")]
+            tauri::RunEvent::ExitRequested { code, api, .. } if code != Some(tauri::RESTART_EXIT_CODE) && restart::pending(_app) => api.prevent_exit(),
             // Closing the last window leaves the app running on macOS; ⌘Q still quits.
             tauri::RunEvent::ExitRequested { code, api, .. } if windows::keeps_running(code) => api.prevent_exit(),
             // A Dock click with no window open opens one.

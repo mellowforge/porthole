@@ -2,6 +2,8 @@ use tauri::menu::{Menu, MenuBuilder, MenuItemBuilder, SubmenuBuilder};
 #[cfg(target_os = "macos")]
 use tauri::menu::PredefinedMenuItem;
 
+#[cfg(target_os = "macos")]
+pub const UPDATE_ID: &str = "check-for-updates";
 /// Id of the custom quit item; `lib.rs` starts the quit sequence (`windows::start_quit`).
 pub const QUIT_ID: &str = "quit";
 /// Id of File ▸ New Window; `lib.rs` opens a window (`windows::open`).
@@ -13,8 +15,15 @@ pub fn build<R: tauri::Runtime>(app: &tauri::AppHandle<R>) -> tauri::Result<Menu
         .accelerator("CmdOrCtrl+Q")
         .build(app)?;
     #[cfg(target_os = "macos")]
-    let app_menu = SubmenuBuilder::new(app, "Porthole")
-        .about(None)
+    let app_menu = SubmenuBuilder::new(app, "Porthole").about(None);
+    #[cfg(target_os = "macos")]
+    let app_menu = if crate::updater::is_configured(app) {
+        app_menu.text(UPDATE_ID, "Check for Updates…")
+    } else {
+        app_menu
+    };
+    #[cfg(target_os = "macos")]
+    let app_menu = app_menu
         .separator()
         .services()
         .separator()

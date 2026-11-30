@@ -13,6 +13,8 @@ use semver::Version;
 use tauri::{AppHandle, Manager, Runtime};
 use tauri_plugin_updater::{Config, Update, UpdaterBuilder, UpdaterExt};
 
+pub(crate) mod workflow;
+
 const STABLE_FEED: &str =
     "https://github.com/mellowforge/porthole/releases/latest/download/latest.json";
 const TARGET: &str = "macos-universal";

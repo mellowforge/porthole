@@ -5,6 +5,9 @@ import { beforeEach, describe, expect, it, vi } from "vitest";
 vi.mock("../api/tauri", () => ({
   endTransaction: vi.fn(async () => "idle"),
   closeQuerySession: vi.fn(async () => undefined),
+  updateWindowIdle: vi.fn(async () => true),
+  updateReply: vi.fn(async () => true),
+  saveUpdateTabs: vi.fn(async () => "committed"),
   saveTabState: vi.fn(async () => undefined),
   quitContinue: vi.fn(async () => undefined),
   reportQuitPrompt: vi.fn(async () => undefined),
@@ -65,7 +68,7 @@ beforeEach(() => {
   destroy.mockResolvedValue(undefined);
   setTitle.mockResolvedValue(undefined);
   (window as unknown as Record<string, unknown>).__TAURI_INTERNALS__ = {};
-  useApp.setState({ screen: "connections", active: null, tabs: [], activeTabId: null, leave: null, leaveError: null });
+  useApp.setState({ screen: "connections", active: null, tabs: [], activeTabId: null, leave: null, leaveError: null, updateAttempt: null });
 });
 
 const ready = async () => {
@@ -229,5 +232,55 @@ describe("quit prompt report", () => {
     await act(async () => useApp.setState({ activeTabId: "q1" }));
     expect(vi.mocked(api.reportQuitPrompt).mock.calls.length).toBe(failed + 1);
     expect(api.reportQuitPrompt).toHaveBeenLastCalledWith(true);
+  });
+});
+
+describe("verified update approval", () => {
+  const event = (attempt: number, action: "begin" | "end") =>
+    act(() => (webviewHandlers["update-restart"] as unknown as (e: { payload: unknown }) => void)({ payload: { attempt, action } }));
+
+  it("keeps the transaction interactive after failed rollback and thaws only for the matching attempt", async () => {
+    withOpenTx();
+    useApp.setState({ active: info });
+    await ready();
+    expect(webviewHandlers["update-restart"]).toBeDefined();
+    event(4, "begin");
+    await screen.findByRole("button", { name: "Roll back" });
+    expect(api.updateReply).toHaveBeenCalledWith(4, { kind: "received" });
+    vi.mocked(api.endTransaction).mockRejectedValueOnce(new Error("transaction still open"));
+    await userEvent.click(screen.getByRole("button", { name: "Roll back" }));
+    expect((await screen.findByRole("alert")).textContent).toContain("transaction still open");
+    expect(api.updateReply).not.toHaveBeenCalledWith(4, { kind: "approved" });
+    await userEvent.click(screen.getByRole("button", { name: "Roll back" }));
+    await waitFor(() => expect(api.updateReply).toHaveBeenCalledWith(4, { kind: "approved" }));
+    expect(api.saveUpdateTabs).toHaveBeenCalledTimes(1);
+    event(3, "end");
+    expect(useApp.getState().updateAttempt).toBe(4);
+    event(4, "end");
+    expect(useApp.getState().updateAttempt).toBeNull();
+  });
+
+  it("revokes a confirmed snapshot if a late callback changes a draft while another window is deciding", async () => {
+    useApp.setState({ screen: "workspace", active: info, tabs: [qtab("idle")] });
+    await ready();
+    event(7, "begin");
+    await waitFor(() => expect(api.updateReply).toHaveBeenCalledWith(7, { kind: "approved" }));
+    act(() => useApp.getState().updateQueryTab("q1", { sql: "late edit" }));
+    await waitFor(() => expect(api.updateReply).toHaveBeenCalledWith(7, { kind: "blocked", message: expect.stringMatching(/changed/i) }));
+    event(7, "end");
+  });
+
+  it("waits for a running query before saving and approving", async () => {
+    const tab = qtab("idle");
+    tab.run.status = "running";
+    useApp.setState({ screen: "workspace", active: info, tabs: [tab] });
+    await ready();
+    expect(webviewHandlers["update-restart"]).toBeDefined();
+    event(9, "begin");
+    await waitFor(() => expect(api.updateReply).toHaveBeenCalledWith(9, { kind: "received" }));
+    expect(api.saveUpdateTabs).not.toHaveBeenCalled();
+    act(() => useApp.setState({ tabs: [qtab("idle")] }));
+    await waitFor(() => expect(api.updateReply).toHaveBeenCalledWith(9, { kind: "approved" }));
+    event(9, "end");
   });
 });

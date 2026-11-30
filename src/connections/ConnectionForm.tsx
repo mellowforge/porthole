@@ -4,7 +4,7 @@ import * as api from "../api/tauri";
 import type { ConnectionProfile, DbKind, Environment, NetworkProfile, ProfileBase, SshAttempt, SslMode } from "../api/types";
 import { Button } from "../components/Button";
 import { useShortcuts } from "../hooks/useShortcuts";
-import { useApp } from "../state/store";
+import { trackWorkspaceWork, useApp } from "../state/store";
 import { capabilities } from "./profile";
 import { sshChallenge, SshPrompt, SshSettings } from "./SshSettings";
 
@@ -165,7 +165,7 @@ export function ConnectionForm({ initial, onSaved, onDeleted }: Props) {
     setBusy(true);
     setStatus(null);
     try {
-      setStatus((await fn()) ?? null);
+      setStatus((await trackWorkspaceWork(fn)) ?? null);
     } catch (e) {
       setStatus({ kind: "error", text: errorMessage(e) });
     } finally {

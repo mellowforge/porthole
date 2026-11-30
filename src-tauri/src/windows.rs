@@ -213,6 +213,10 @@ fn exit(app: &AppHandle) {
 /// With no window there is nothing to ask, so it quits. Quit during a quit asks the
 /// window being asked again.
 pub fn start_quit(app: &AppHandle) {
+    #[cfg(target_os = "macos")]
+    if crate::restart::pending(app) {
+        return;
+    }
     let windows = app.webview_windows();
     if windows.is_empty() {
         return exit(app);
@@ -284,11 +288,19 @@ fn logical_position(window: &tauri::WebviewWindow) -> Option<(f64, f64)> {
     read().map_err(|e| eprintln!("could not read the position of {}: {e}", window.label())).ok()
 }
 
+/// Serializes window creation with the updater’s window snapshot.
+pub(crate) fn opening() -> MutexGuard<'static, ()> {
+    static OPENING: Mutex<()> = Mutex::new(());
+    OPENING.lock().unwrap_or_else(|e| e.into_inner())
+}
+
 /// Opens a new window like `main`, on the Connections screen.
 pub fn open(app: &AppHandle) -> AppResult<()> {
-    // Two opens at once must not pick the same label.
-    static OPENING: Mutex<()> = Mutex::new(());
-    let _guard = OPENING.lock().unwrap_or_else(|e| e.into_inner());
+    let _guard = opening();
+    #[cfg(target_os = "macos")]
+    if crate::restart::pending(app) {
+        return Err(AppError::Query("Porthole is preparing to restart.".into()));
+    }
 
     let mut config = app
         .config()

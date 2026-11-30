@@ -120,6 +120,7 @@ fn notify<S: serde::Serialize + Clone>(app: &AppHandle, event: &str, payload: S)
 /// `password`: `None` keeps the stored one, `Some("")` deletes it, `Some(p)` stores it.
 #[tauri::command]
 pub(crate) async fn save_connection(
+    _window: tauri::Window,
     app: AppHandle,
     db: State<'_, AppDb>,
     secrets: State<'_, Arc<dyn SecretStore>>,
@@ -127,6 +128,8 @@ pub(crate) async fn save_connection(
     profile: ConnectionProfile,
     password: Option<String>,
 ) -> AppResult<ConnectionProfile> {
+    #[cfg(target_os = "macos")]
+    let _activity = crate::restart::activity(&_window)?;
     let _guard = ssh_secrets.0.lock().await;
     let saved = save_profile(&db, secrets.inner().as_ref(), profile, password).await?;
     notify(&app, CONNECTIONS_CHANGED, ());
@@ -135,12 +138,15 @@ pub(crate) async fn save_connection(
 
 #[tauri::command]
 pub(crate) async fn delete_connection(
+    _window: tauri::Window,
     app: AppHandle,
     db: State<'_, AppDb>,
     secrets: State<'_, Arc<dyn SecretStore>>,
     ssh_secrets: State<'_, SshSecrets>,
     id: String,
 ) -> AppResult<()> {
+    #[cfg(target_os = "macos")]
+    let _activity = crate::restart::activity(&_window)?;
     let _guard = ssh_secrets.0.lock().await;
     delete_profile(&db, secrets.inner().as_ref(), &id).await?;
     notify(&app, CONNECTIONS_CHANGED, ());
@@ -149,8 +155,11 @@ pub(crate) async fn delete_connection(
 
 #[tauri::command]
 pub(crate) async fn forget_ssh_passphrase(
+    _window: tauri::Window,
     secrets: State<'_, Arc<dyn SecretStore>>, ssh_secrets: State<'_, SshSecrets>, id: String,
 ) -> AppResult<()> {
+    #[cfg(target_os = "macos")]
+    let _activity = crate::restart::activity(&_window)?;
     let _guard = ssh_secrets.0.lock().await;
     secrets.delete(&ssh_passphrase_key(&id))
 }
@@ -212,6 +221,8 @@ pub(crate) async fn test_connection(
     password: Option<String>,
     ssh_attempt: Option<SshAttempt>,
 ) -> AppResult<TestResult> {
+    #[cfg(target_os = "macos")]
+    let _activity = crate::restart::activity(&window)?;
     let mut reservation = sessions.reserve_connecting_window(window.label());
     if window.is_visible().is_err() {
         return Err(AppError::NotFound("The window was closed while testing the connection".into()));
@@ -242,6 +253,8 @@ pub(crate) async fn connect(
     id: String,
     ssh_attempt: Option<SshAttempt>,
 ) -> AppResult<ConnectedInfo> {
+    #[cfg(target_os = "macos")]
+    let _activity = crate::restart::activity(&window)?;
     let mut reservation = sessions.reserve_connecting_window(window.label());
     if window.is_visible().is_err() {
         return Err(AppError::NotFound("The window was closed while connecting".into()));
@@ -347,6 +360,8 @@ pub async fn disconnect(
     query_sessions: State<'_, QuerySessions>,
     jobs: State<'_, ExportJobs>,
 ) -> AppResult<()> {
+    #[cfg(target_os = "macos")]
+    let _activity = crate::restart::activity(&window)?;
     jobs.cancel_window(window.label());
     query_sessions.close_window(window.label()).await;
     sessions.remove(window.label()).await;
@@ -379,6 +394,8 @@ pub async fn fetch_page(
     sessions: State<'_, Sessions>,
     req: PageRequest,
 ) -> AppResult<TablePage> {
+    #[cfg(target_os = "macos")]
+    let _activity = crate::restart::activity(&window)?;
     let (_, driver) = sessions.get(window.label()).await?;
     driver.fetch_page(&req).await
 }
@@ -391,6 +408,8 @@ pub async fn cancel_page(
     sessions: State<'_, Sessions>,
     table: TableRef,
 ) -> AppResult<u32> {
+    #[cfg(target_os = "macos")]
+    let _activity = crate::restart::activity(&window)?;
     let (_, driver) = sessions.get(window.label()).await?;
     driver.cancel_pages(&table).await
 }
@@ -413,6 +432,8 @@ pub async fn apply_changes(
     sessions: State<'_, Sessions>,
     set: ChangeSet,
 ) -> AppResult<ApplyResult> {
+    #[cfg(target_os = "macos")]
+    let _activity = crate::restart::activity(&window)?;
     let (_, driver) = sessions.get(window.label()).await?;
     driver.apply_changes(&set).await
 }
@@ -463,6 +484,8 @@ pub async fn save_query(
     sessions: State<'_, Sessions>,
     mut query: SavedQuery,
 ) -> AppResult<SavedQuery> {
+    #[cfg(target_os = "macos")]
+    let _activity = crate::restart::activity(&window)?;
     let connection_id = session_conn_id(&window, &sessions).await?;
     query.connection_id = connection_id.clone();
     let saved = db.upsert_saved_query(query).await?;
@@ -478,6 +501,8 @@ pub async fn delete_saved_query(
     sessions: State<'_, Sessions>,
     id: String,
 ) -> AppResult<()> {
+    #[cfg(target_os = "macos")]
+    let _activity = crate::restart::activity(&window)?;
     let connection_id = session_conn_id(&window, &sessions).await?;
     db.delete_saved_query(&id).await?;
     notify(&app, SAVED_QUERIES_CHANGED, SavedQueriesChanged { connection_id });
@@ -530,14 +555,52 @@ pub async fn save_tab_state(
     sessions: State<'_, Sessions>,
     json: String,
 ) -> AppResult<()> {
+    #[cfg(target_os = "macos")]
+    let _activity = crate::restart::activity(&window)?;
     save_tab_state_for(&db, &sessions, window.label(), &json).await
+}
+
+#[cfg(target_os = "macos")]
+#[derive(serde::Serialize, Debug, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub(crate) enum TabCommit {
+    Committed,
+    Unchanged,
+    NotOwner,
+}
+
+#[cfg(target_os = "macos")]
+async fn commit_update_tabs(db: &AppDb, sessions: &Sessions, label: &str, expected: &str, json: &str) -> AppResult<TabCommit> {
+    let Some(owner) = sessions.tab_state_connection(label).await? else {
+        return Ok(TabCommit::NotOwner);
+    };
+    if owner != expected {
+        return Err(AppError::Storage("The connection changed before its tabs could be saved.".into()));
+    }
+    if db.load_tab_state(&owner).await?.as_deref() == Some(json) {
+        return Ok(TabCommit::Unchanged);
+    }
+    db.save_tab_state(&owner, json).await?;
+    Ok(TabCommit::Committed)
+}
+
+#[cfg(target_os = "macos")]
+#[tauri::command]
+pub(crate) async fn save_update_tabs(
+    window: tauri::Window, db: State<'_, AppDb>, sessions: State<'_, Sessions>, connection_id: String, json: String,
+) -> AppResult<TabCommit> {
+    let _activity = crate::restart::activity(&window)?;
+    commit_update_tabs(&db, &sessions, window.label(), &connection_id, &json).await
 }
 
 /// The window left the workspace (its tabs were just saved): another window on the same
 /// connection becomes the one that saves.
 #[tauri::command]
-pub fn release_tab_state(window: tauri::Window, sessions: State<'_, Sessions>) {
+pub fn release_tab_state(window: tauri::Window, sessions: State<'_, Sessions>) -> AppResult<()> {
+    #[cfg(target_os = "macos")]
+    let _activity = crate::restart::activity(&window)?;
     sessions.release_tab_state(window.label());
+    Ok(())
 }
 
 /// The run error after the tab's connection went away; `reason` is what ended it, when known.
@@ -577,6 +640,8 @@ pub async fn run_query(
     req: RunRequest,
     on_event: tauri::ipc::Channel<RunEvent>,
 ) -> AppResult<RunOutcome> {
+    #[cfg(target_os = "macos")]
+    let _activity = crate::restart::activity(&window)?;
     let label = window.label();
     let (profile, driver) = sessions.get(label).await?;
     let database = target_database(&profile, req.database.as_deref());
@@ -632,6 +697,8 @@ pub async fn end_transaction(
     tab_id: String,
     commit: bool,
 ) -> AppResult<TxStatus> {
+    #[cfg(target_os = "macos")]
+    let _activity = crate::restart::activity(&window)?;
     let Some(tab) = query_sessions.get(window.label(), &tab_id).await else {
         return end_without_session(commit);
     };
@@ -647,6 +714,8 @@ pub async fn close_query_session(
     query_sessions: State<'_, QuerySessions>,
     tab_id: String,
 ) -> AppResult<()> {
+    #[cfg(target_os = "macos")]
+    let _activity = crate::restart::activity(&window)?;
     query_sessions.close(window.label(), &tab_id).await;
     Ok(())
 }
@@ -1098,6 +1167,14 @@ mod tests {
         assert_eq!(load_tab_state_for(&db, &sessions, "w1").await.unwrap().as_deref(), Some("{\"owner\":1}"));
         assert!(load_tab_state_for(&db, &sessions, "nobody").await.is_err());
 
+        #[cfg(target_os = "macos")]
+        {
+            assert_eq!(commit_update_tabs(&db, &sessions, "w2", &p.id, "secondary").await.unwrap(), TabCommit::NotOwner);
+            assert!(commit_update_tabs(&db, &sessions, "w1", "other", "wrong session").await.is_err());
+            assert_eq!(commit_update_tabs(&db, &sessions, "w1", &p.id, "updated").await.unwrap(), TabCommit::Committed);
+            assert_eq!(commit_update_tabs(&db, &sessions, "w1", &p.id, "updated").await.unwrap(), TabCommit::Unchanged);
+            save_tab_state_for(&db, &sessions, "w1", "{\"owner\":1}").await.unwrap();
+        }
         // w1 leaves for the Connections screen: w2 takes over.
         sessions.release_tab_state("w1");
         save_tab_state_for(&db, &sessions, "w1", "{\"owner\":1,\"late\":true}").await.unwrap();
@@ -1202,6 +1279,8 @@ pub async fn export_table(
     format: ExportFormat,
     on_progress: Channel<ExportProgress>,
 ) -> AppResult<ExportOutcome> {
+    #[cfg(target_os = "macos")]
+    let _activity = crate::restart::activity(&window)?;
     let (_, driver) = sessions.get(window.label()).await?;
     let cancel = jobs.start(window.label(), &id);
     let result = async {
@@ -1231,6 +1310,8 @@ pub async fn export_rows(
     // One `CellType` code string per row; the UI sends it only for results that have it.
     cell_types: Option<Vec<String>>,
 ) -> AppResult<ExportOutcome> {
+    #[cfg(target_os = "macos")]
+    let _activity = crate::restart::activity(&window)?;
     let cancel = jobs.start(window.label(), &id);
     let result = async {
         let Some(target) = ask_save_path(window.app_handle(), &window, &export_file_name(&name, format), format).await? else {
@@ -1267,6 +1348,8 @@ pub async fn export_query(
     format: ExportFormat,
     on_progress: Channel<ExportProgress>,
 ) -> AppResult<ExportOutcome> {
+    #[cfg(target_os = "macos")]
+    let _activity = crate::restart::activity(&window)?;
     let label = window.label();
     let (profile, driver) = sessions.get(label).await?;
     let cancel = jobs.start(label, &id);

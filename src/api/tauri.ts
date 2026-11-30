@@ -209,3 +209,15 @@ export const quitContinue = (): Promise<void> => invoke("quit_continue");
 export const reportQuitPrompt = (asks: boolean): Promise<void> => invoke("report_quit_prompt", { asks });
 /** The user cancelled (or turned to something else): the quit sequence ends. */
 export const quitCancel = (): Promise<void> => invoke("quit_cancel");
+
+export type RestartReply =
+  | { kind: "received" | "approved" | "cancelled" | "heartbeat" }
+  | { kind: "blocked"; message: string };
+
+export const updateReply = (attempt: number, reply: RestartReply): Promise<boolean> =>
+  invoke("update_reply", { attempt, reply });
+
+export const saveUpdateTabs = (connectionId: string, json: string): Promise<"committed" | "unchanged" | "notOwner"> =>
+  invoke("save_update_tabs", { connectionId, json });
+
+export const updateWindowIdle = (attempt: number): Promise<boolean> => invoke("update_window_idle", { attempt });

@@ -3,7 +3,7 @@ import { useCallback, useEffect, useMemo, useState } from "react";
 import { Button } from "../components/Button";
 import { flushTabState } from "../state/persist";
 import { quitCancelSettled } from "./useWindowEvents";
-import { leaveTabIds, tabsWithEdits, txNeedsAsk, useApp } from "../state/store";
+import { leaveTabIds, trackWorkspaceWork, tabsWithEdits, txNeedsAsk, useApp } from "../state/store";
 import type { LeaveChoice, QueryTab, TableTab } from "../state/store";
 import { counts, type PendingChanges, toChangeSet } from "../table/pending";
 import { saveConfirmCopy, SqlStatements, UNCERTAIN_CONFIRM, useSqlPreview } from "../table/SqlPreview";
@@ -52,12 +52,13 @@ export function LeaveGuard() {
       .onCloseRequested((e) => {
         // Always intercept: the tab state is flushed before the window goes away.
         e.preventDefault();
+        if (useApp.getState().updateAttempt !== null) return;
         useApp.getState().requestLeave("window", leaveTabIds(useApp.getState().tabs), () =>
-          void flushTabState()
+          void trackWorkspaceWork(() => flushTabState()
             // A quit this request replaced is cancelled in Rust before the window goes away.
             .then(() => quitCancelSettled())
             .then(() => win.destroy())
-            .catch(fail("destroy")),
+            .catch(fail("destroy"))),
         );
       })
       .then(keep, fail("onCloseRequested"));

@@ -199,11 +199,29 @@ function snapshot(): { key: string; json: string } | null {
   return { key: `${active?.profile?.id ?? ""}:${json}`, json };
 }
 
-async function save(): Promise<void> {
-  const snap = snapshot();
-  if (!snap || snap.key === lastSaved) return;
+// Every write from this webview joins the same queue, including explicit discard and restart.
+let writing: Promise<unknown> | null = null;
+function serializeWrite<T>(write: () => Promise<T>): Promise<T> {
+  const result = writing ? writing.then(write, write) : write();
+  writing = result;
   saving++;
   notifyPending();
+  const done = () => {
+    if (writing === result) writing = null;
+    saving--;
+    notifyPending();
+  };
+  void result.then(done, done);
+  return result;
+}
+
+function save(): Promise<void> {
+  return serializeWrite(saveCurrent);
+}
+
+async function saveCurrent(): Promise<void> {
+  const snap = snapshot();
+  if (!snap || snap.key === lastSaved) return;
   try {
     await api.saveTabState(snap.json);
     lastSaved = snap.key;
@@ -215,31 +233,54 @@ async function save(): Promise<void> {
     console.error("save_tab_state failed", e);
     failedNotice = tabsNotSaved(errorMessage(e));
     useApp.setState({ tabsNotice: failedNotice });
-  } finally {
-    saving--;
-    notifyPending();
   }
 }
 
 /** Saves right now. Never rejects: a failure must not block leaving. */
 export async function flushTabState(): Promise<void> {
+  cancelTimer();
+  await save();
+}
+
+function cancelTimer() {
   if (timer) {
     clearTimeout(timer);
     timer = null;
     notifyPending();
   }
-  await save();
+}
+
+/** Called with window input frozen. The ordinary cache includes non-owner no-ops. */
+export async function flushUpdateTabs(): Promise<void> {
+  cancelTimer();
+  await serializeWrite(async () => {
+    const { active, screen, tabs, activeTabId, tabsSaveBlocked } = useApp.getState();
+    if (screen !== "workspace") return;
+    if (tabsSaveBlocked) {
+      if (tabs.length) throw new Error("Reconnect to restore or discard the saved tabs before updating.");
+      return;
+    }
+    if (!active) throw new Error("Reconnect before updating.");
+    const json = JSON.stringify(serializeTabs(tabs, activeTabId));
+    const result = await api.saveUpdateTabs(active.profile.id, json);
+    if (result === "notOwner" && !tabs.length) return;
+    if (result === "notOwner") throw new Error("Another window owns the saved tabs. Save your drafts and close the tabs in this window before updating.");
+    if (result !== "committed" && result !== "unchanged") throw new Error("Could not confirm that your tabs were saved.");
+    lastSaved = `${active.profile.id}:${json}`;
+  });
 }
 
 /**
  * Overwrites the stored tabs that could not be restored with this window's current tabs and
  * lifts the save block. Never rejects: a failed write keeps saving blocked and says why.
  */
-export async function discardStoredTabs(): Promise<void> {
+export function discardStoredTabs(): Promise<void> {
+  return serializeWrite(discardCurrent);
+}
+
+async function discardCurrent(): Promise<void> {
   const { tabs, activeTabId, active } = useApp.getState();
   const json = JSON.stringify(serializeTabs(tabs, activeTabId));
-  saving++;
-  notifyPending();
   try {
     await api.saveTabState(json);
     lastSaved = `${active?.profile?.id ?? ""}:${json}`;
@@ -248,9 +289,6 @@ export async function discardStoredTabs(): Promise<void> {
     void save();
   } catch (e) {
     useApp.setState({ tabsSaveBlocked: true, tabsNotice: `Couldn't discard the saved tabs: ${errorMessage(e)}` });
-  } finally {
-    saving--;
-    notifyPending();
   }
 }
 

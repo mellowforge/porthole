@@ -1,6 +1,6 @@
 import * as api from "../api/tauri";
 import { flushTabState } from "../state/persist";
-import { leaveTabIds, useApp } from "../state/store";
+import { leaveTabIds, trackWorkspaceWork, useApp } from "../state/store";
 
 /** Stops this window owning its connection's tab state. Never rejects: a failure must not block leaving. */
 async function releaseTabState(): Promise<void> {
@@ -20,8 +20,8 @@ async function releaseTabState(): Promise<void> {
 export function switchConnection(selectId?: string, reason: "edit" | "switch" = "switch") {
   const { requestLeave, openConnections, tabs } = useApp.getState();
   requestLeave(reason, leaveTabIds(tabs), () =>
-    void flushTabState()
+    void trackWorkspaceWork(() => flushTabState()
       .then(releaseTabState)
-      .then(() => openConnections(selectId)),
+      .then(() => openConnections(selectId))),
   );
 }
