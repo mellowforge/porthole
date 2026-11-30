@@ -58,7 +58,7 @@ export function useWindowEvents() {
 
     const proceed = () =>
       void flushTabState()
-        .then(() => api.quitContinue())
+        .then(canLeave => canLeave ? api.quitContinue() : cancelQuit())
         .catch(fail("quit_continue"));
     getCurrentWebviewWindow()
       .listen("quit-requested", () => {

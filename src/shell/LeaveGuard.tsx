@@ -54,11 +54,12 @@ export function LeaveGuard() {
         e.preventDefault();
         if (useApp.getState().updateAttempt !== null) return;
         useApp.getState().requestLeave("window", leaveTabIds(useApp.getState().tabs), () =>
-          void trackWorkspaceWork(() => flushTabState()
+          void trackWorkspaceWork(async () => {
+            if (!await flushTabState()) return;
             // A quit this request replaced is cancelled in Rust before the window goes away.
-            .then(() => quitCancelSettled())
-            .then(() => win.destroy())
-            .catch(fail("destroy"))),
+            await quitCancelSettled();
+            await win.destroy();
+          }).catch(fail("destroy")),
         );
       })
       .then(keep, fail("onCloseRequested"));

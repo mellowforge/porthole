@@ -88,7 +88,7 @@ impl Restart {
         })
     }
 
-    fn reply(&self, label: &str, id: u64, reply: Reply) -> bool {
+    pub(super) fn reply(&self, label: &str, id: u64, reply: Reply) -> bool {
         let mut state = self.lock();
         let busy = state.active.contains_key(label);
         let Some(a) = state
@@ -194,6 +194,22 @@ impl Restart {
             .ok_or("The restart was cancelled.")?;
         Self::check(a, Instant::now())?;
         Ok(a.windows.get(a.next).cloned())
+    }
+
+    /// Checked under the tab-write lock, before writing a snapshot requested by this window.
+    pub(super) fn require_snapshot(&self, label: &str, id: u64) -> AppResult<()> {
+        let state = self.lock();
+        if state.attempt.as_ref().is_some_and(|a| {
+            a.id == id
+                && a.windows.get(a.next).is_some_and(|w| w == label)
+                && a.seen.contains_key(label)
+                && Self::check(a, Instant::now()).is_ok()
+        }) {
+            return Ok(());
+        }
+        Err(AppError::Storage(
+            "The update is no longer waiting for this window’s tabs.".into(),
+        ))
     }
 
     /// After every window durably approves, ask each to close its Cancel control before installation.

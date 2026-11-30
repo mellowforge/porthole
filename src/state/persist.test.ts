@@ -348,7 +348,7 @@ describe("persist", () => {
     vi.spyOn(console, "error").mockImplementation(() => {});
     vi.mocked(api.saveTabState).mockRejectedValue(new Error("disk"));
     useApp.setState({ screen: "workspace", tabs: [q()], activeTabId: "q:1" });
-    await expect(flushTabState()).resolves.toBeUndefined();
+    await expect(flushTabState()).resolves.toBe(true);
   });
 });
 
@@ -377,11 +377,31 @@ describe("final update snapshot", () => {
     const old = flushTabState();
     useApp.setState({ tabs: [q({ sql: "final draft" })] });
     vi.mocked(api.saveUpdateTabs).mockResolvedValue("committed");
-    const final = flushUpdateTabs();
+    const final = flushUpdateTabs(41);
     expect(api.saveUpdateTabs).not.toHaveBeenCalled();
     finish();
     await Promise.all([old, final]);
-    expect(api.saveUpdateTabs).toHaveBeenCalledWith("c1", expect.stringContaining("final draft"));
+    expect(api.saveUpdateTabs).toHaveBeenCalledWith(41, "c1", expect.stringContaining("final draft"));
+  });
+
+  it("allows the next ordinary save after a strict IPC reply never arrives", async () => {
+    workspace();
+    vi.useFakeTimers();
+    let late!: () => void;
+    vi.mocked(api.saveUpdateTabs).mockImplementationOnce(() => new Promise(resolve => { late = () => resolve("committed"); }));
+    const expired = flushUpdateTabs(41).catch(() => {});
+    try {
+      await vi.advanceTimersByTimeAsync(30_001);
+      useApp.setState({ tabs: [q({ sql: "newer draft" })] });
+      const newer = flushTabState();
+      await vi.advanceTimersByTimeAsync(0);
+      expect(api.saveTabState).toHaveBeenCalledWith(expect.stringContaining("newer draft"));
+      await newer;
+    } finally {
+      late();
+      await expired;
+      vi.useRealTimers();
+    }
   });
 
   it("drops a queued strict snapshot after its attempt has ended", async () => {
@@ -390,7 +410,7 @@ describe("final update snapshot", () => {
     vi.mocked(api.saveTabState).mockImplementationOnce(() => new Promise<void>(resolve => { finish = resolve; }));
     const old = flushTabState();
     let current = true;
-    const queued = flushUpdateTabs(() => current);
+    const queued = flushUpdateTabs(41, () => current);
     current = false;
     finish();
     await Promise.all([old, queued]);
@@ -400,11 +420,11 @@ describe("final update snapshot", () => {
   it("refuses non-owner drafts, failed restores and storage errors", async () => {
     workspace();
     vi.mocked(api.saveUpdateTabs).mockResolvedValue("notOwner");
-    await expect(flushUpdateTabs()).rejects.toThrow(/another window/i);
+    await expect(flushUpdateTabs(41)).rejects.toThrow(/another window/i);
     useApp.setState({ tabsSaveBlocked: true });
-    await expect(flushUpdateTabs()).rejects.toThrow(/restore/i);
+    await expect(flushUpdateTabs(41)).rejects.toThrow(/restore/i);
     useApp.setState({ tabsSaveBlocked: false });
     vi.mocked(api.saveUpdateTabs).mockRejectedValue(new Error("disk full"));
-    await expect(flushUpdateTabs()).rejects.toThrow("disk full");
+    await expect(flushUpdateTabs(41)).rejects.toThrow("disk full");
   });
 });

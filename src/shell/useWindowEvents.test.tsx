@@ -92,6 +92,25 @@ describe("quit-requested", () => {
     expect(vi.mocked(api.saveTabState).mock.invocationCallOrder[0]).toBeLessThan(vi.mocked(api.quitContinue).mock.invocationCallOrder[0]);
   });
 
+  it("retains a promoted window’s unsaved draft on Quit and window close", async () => {
+    useApp.setState({ screen: "workspace", active: info, tabs: [{ ...qtab("idle"), sql: "promoted draft" }] });
+    vi.mocked(api.saveTabState).mockResolvedValueOnce("notOwner").mockResolvedValue("conflict");
+    const { flushTabState } = await import("../state/persist");
+    await ready();
+    await act(async () => { await flushTabState(); });
+    expect(api.reportQuitPrompt).toHaveBeenLastCalledWith(true);
+    await act(async () => webviewHandlers["quit-requested"]());
+    expect(api.quitCancel).toHaveBeenCalled();
+    expect(api.quitContinue).not.toHaveBeenCalled();
+    await act(async () => closeHandlers[0]({ preventDefault: vi.fn() }));
+    expect(destroy).not.toHaveBeenCalled();
+    expect(useApp.getState().tabsNotice).toMatch(/save your drafts/i);
+    vi.mocked(api.saveTabState).mockResolvedValue(undefined);
+    act(() => useApp.setState({ tabs: [] }));
+    await act(async () => closeHandlers[0]({ preventDefault: vi.fn() }));
+    expect(destroy).toHaveBeenCalled();
+  });
+
   it("quit cancel tells Rust", async () => {
     withOpenTx();
     await ready();
@@ -303,6 +322,22 @@ describe("verified update approval", () => {
       vi.useRealTimers();
     }
     expect(api.updateReply).not.toHaveBeenCalledWith(15, { kind: "approved" });
+  });
+
+  it("thaws after the receipt and end event are both lost", async () => {
+    await ready();
+    vi.useFakeTimers();
+    vi.mocked(api.updateReply).mockImplementation(() => new Promise(() => {}));
+    try {
+      event(16, "begin");
+      await act(async () => vi.advanceTimersByTimeAsync(56_000));
+      expect(useApp.getState().updateAttempt).toBeNull();
+      expect(api.updateReply).not.toHaveBeenCalledWith(16, { kind: "approved" });
+    } finally {
+      event(16, "end");
+      vi.mocked(api.updateReply).mockResolvedValue(true);
+      vi.useRealTimers();
+    }
   });
 
   it("keeps a rejected cancellation latched while native work is busy and retries", async () => {

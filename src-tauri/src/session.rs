@@ -35,6 +35,8 @@ pub(crate) struct TabOwner {
 pub struct Sessions {
     inner: Mutex<HashMap<String, Entry>>,
     connecting: Mutex<HashMap<String, PendingConnections>>,
+    /// Orders actual SQLite tab writes even when a webview times out waiting for its IPC response.
+    pub(crate) tab_writes: tokio::sync::Mutex<()>,
 }
 
 struct PendingConnections {

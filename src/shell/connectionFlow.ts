@@ -20,8 +20,10 @@ async function releaseTabState(): Promise<void> {
 export function switchConnection(selectId?: string, reason: "edit" | "switch" = "switch") {
   const { requestLeave, openConnections, tabs } = useApp.getState();
   requestLeave(reason, leaveTabIds(tabs), () =>
-    void trackWorkspaceWork(() => flushTabState()
-      .then(releaseTabState)
-      .then(() => openConnections(selectId))),
+    void trackWorkspaceWork(async () => {
+      if (!await flushTabState()) return;
+      await releaseTabState();
+      openConnections(selectId);
+    }),
   );
 }

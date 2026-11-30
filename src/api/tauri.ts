@@ -93,7 +93,8 @@ export const listHistory = (limit: number): Promise<HistoryEntry[]> => invoke("l
 
 export const loadTabState = (): Promise<string | null> => invoke("load_tab_state");
 
-export const saveTabState = (json: string, options?: { discard: true }): Promise<void> => invoke("save_tab_state", { json, ...options });
+export type TabSaveResult = "committed" | "unchanged" | "notOwner" | "preserved" | "conflict";
+export const saveTabState = (json: string, options?: { discard: true }): Promise<TabSaveResult | void> => invoke("save_tab_state", { json, ...options });
 
 /** Releases this workspace’s claim on the connection’s saved tabs. */
 export const releaseTabState = (): Promise<void> => invoke("release_tab_state");
@@ -217,7 +218,7 @@ export type RestartReply =
 export const updateReply = (attempt: number, reply: RestartReply): Promise<boolean> =>
   invoke("update_reply", { attempt, reply });
 
-export const saveUpdateTabs = (connectionId: string, json: string): Promise<"committed" | "unchanged" | "notOwner" | "preserved"> =>
-  invoke("save_update_tabs", { connectionId, json });
+export const saveUpdateTabs = (attempt: number, connectionId: string, json: string): Promise<TabSaveResult> =>
+  invoke("save_update_tabs", { attempt, connectionId, json });
 
 export const updateWindowIdle = (attempt: number): Promise<boolean> => invoke("update_window_idle", { attempt });

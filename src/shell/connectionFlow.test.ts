@@ -43,6 +43,15 @@ describe("switchConnection", () => {
     expect(useApp.getState().selectedConnectionId).toBe("c2");
   });
 
+  it("keeps both tab snapshots when switching would lose a promoted workspace’s draft", async () => {
+    useApp.setState({ tabs: [{ ...tab, sql: "unrestored local draft" }] });
+    vi.mocked(api.saveTabState).mockResolvedValue("conflict");
+    switchConnection();
+    await vi.waitFor(() => expect(useApp.getState().tabsNotice).toMatch(/save your drafts/i));
+    expect(api.releaseTabState).not.toHaveBeenCalled();
+    expect(useApp.getState().screen).toBe("workspace");
+  });
+
   it("a failed release still leaves the workspace", async () => {
     const error = vi.spyOn(console, "error").mockImplementation(() => {});
     vi.mocked(api.releaseTabState).mockRejectedValue(new Error("ipc down"));

@@ -174,8 +174,17 @@ let saving = 0;
 const pendingListeners = new Set<() => void>();
 const notifyPending = () => pendingListeners.forEach((l) => l());
 
-/** Whether tab state has a write waiting or running: quitting right now would lose it. */
-export const tabStatePending = () => timer !== null || saving > 0;
+// A secondary may be promoted between its autosave and a Dock quit. Ask again before leaving.
+let uncheckedOwner: string | null = null;
+function needsOwnerCheck() {
+  const { active, screen, tabs } = useApp.getState();
+  return screen === "workspace" && tabs.length > 0 && uncheckedOwner === active?.profile.id;
+}
+
+/** Whether exiting immediately could skip a write or lose tabs whose ownership needs rechecking. */
+export const tabStatePending = () => timer !== null || saving > 0 || needsOwnerCheck();
+
+const TAB_CONFLICT = "This window has not loaded the previous window’s saved tabs. Save your drafts separately, close the tabs in this window, and reconnect.";
 
 /** Calls `listener` whenever `tabStatePending()` may have changed. Returns the unsubscribe. */
 export function onTabStatePendingChange(listener: () => void): () => void {
@@ -189,14 +198,15 @@ let lastSaved: string | null = null;
 /** The `tabsNotice` the last failed save showed, cleared by the next successful one. */
 let failedNotice: string | null = null;
 
-function snapshot(): { key: string; json: string } | null {
+function snapshot() {
   const { screen, tabs, activeTabId, active, tabsSaveBlocked } = useApp.getState();
   // The backend scopes the save to the current session; never write outside a workspace.
   if (screen !== "workspace") return null;
   // The stored tabs could not be restored: saving now would overwrite them.
   if (tabsSaveBlocked) return null;
   const json = JSON.stringify(serializeTabs(tabs, activeTabId));
-  return { key: `${active?.profile?.id ?? ""}:${json}`, json };
+  const connectionId = active?.profile?.id ?? "";
+  return { key: `${connectionId}:${json}`, active, connectionId, hasTabs: tabs.length > 0, json };
 }
 
 // Every write from this webview joins the same queue, including explicit discard and restart.
@@ -215,31 +225,43 @@ function serializeWrite<T>(write: () => Promise<T>): Promise<T> {
   return result;
 }
 
-function save(): Promise<void> {
+function save(): Promise<boolean> {
   return serializeWrite(saveCurrent);
 }
 
-async function saveCurrent(): Promise<void> {
+async function saveCurrent(): Promise<boolean> {
   const snap = snapshot();
-  if (!snap || snap.key === lastSaved) return;
+  if (!snap || snap.key === lastSaved) return true;
   try {
-    await api.saveTabState(snap.json);
-    lastSaved = snap.key;
+    const result = await api.saveTabState(snap.json);
+    // Reconnecting to the same profile creates a new workspace with its own restore/ownership result.
+    if (snap.active !== useApp.getState().active) return false;
+    const recheck = snap.hasTabs && (result === "notOwner" || result === "conflict");
+    uncheckedOwner = recheck ? snap.connectionId : null;
+    lastSaved = recheck ? null : snap.key;
+    if (result === "conflict") {
+      failedNotice = TAB_CONFLICT;
+      useApp.setState({ tabsNotice: failedNotice });
+      return false;
+    }
     // Only when it still shows: a newer notice stays.
     if (failedNotice !== null && useApp.getState().tabsNotice === failedNotice) useApp.setState({ tabsNotice: null });
     failedNotice = null;
+    return true;
   } catch (e) {
-    // Not blocking: the next change tries again.
+    if (snap.active !== useApp.getState().active) return false;
+    // Ordinary errors retain the historical best-effort leave unless ownership still needs checking.
     console.error("save_tab_state failed", e);
     failedNotice = tabsNotSaved(errorMessage(e));
     useApp.setState({ tabsNotice: failedNotice });
+    return !needsOwnerCheck();
   }
 }
 
-/** Saves right now. Never rejects: a failure must not block leaving. */
-export async function flushTabState(): Promise<void> {
+/** A false result keeps the workspace open to resolve an inherited snapshot collision. */
+export async function flushTabState(): Promise<boolean> {
   cancelTimer();
-  await save();
+  return save();
 }
 
 function cancelTimer() {
@@ -250,11 +272,19 @@ function cancelTimer() {
   }
 }
 
-/** Called with window input frozen. The ordinary cache includes non-owner no-ops. */
-export async function flushUpdateTabs(stillWaiting = () => true): Promise<void> {
+/** One deadline bounds the queue wait and the strict IPC response. Native serializes actual writes. */
+export async function flushUpdateTabs(attempt: number, stillWaiting = () => true): Promise<void> {
   cancelTimer();
-  await serializeWrite(async () => {
-    if (!stillWaiting()) return;
+  let expired = false;
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  const timeout = new Promise<never>((_, reject) => {
+    timer = setTimeout(() => {
+      expired = true;
+      reject(new Error("Could not confirm that your tabs were saved. Check again."));
+    }, 30_000);
+  });
+  const write = serializeWrite(async () => {
+    if (expired || !stillWaiting()) return;
     const { active, screen, tabs, activeTabId, tabsSaveBlocked } = useApp.getState();
     if (screen !== "workspace") return;
     if (tabsSaveBlocked) {
@@ -263,12 +293,22 @@ export async function flushUpdateTabs(stillWaiting = () => true): Promise<void> 
     }
     if (!active) throw new Error("Reconnect before updating.");
     const json = JSON.stringify(serializeTabs(tabs, activeTabId));
-    const result = await api.saveUpdateTabs(active.profile.id, json);
+    const result = await Promise.race([api.saveUpdateTabs(attempt, active.profile.id, json), timeout]);
     if ((result === "notOwner" || result === "preserved") && !tabs.length) return;
-    if (result === "notOwner") throw new Error("Another window owns the saved tabs. Save your drafts and close the tabs in this window before updating.");
+    if (result === "conflict" || result === "notOwner") {
+      uncheckedOwner = active.profile.id;
+      lastSaved = null;
+      throw new Error(result === "conflict" ? TAB_CONFLICT : "Another window owns the saved tabs. Save your drafts and close the tabs in this window before updating.");
+    }
     if (result !== "committed" && result !== "unchanged") throw new Error("Could not confirm that your tabs were saved.");
+    uncheckedOwner = null;
     lastSaved = `${active.profile.id}:${json}`;
   });
+  try {
+    await Promise.race([write, timeout]);
+  } finally {
+    clearTimeout(timer);
+  }
 }
 
 /**
@@ -283,7 +323,10 @@ async function discardCurrent(): Promise<void> {
   const { tabs, activeTabId, active } = useApp.getState();
   const json = JSON.stringify(serializeTabs(tabs, activeTabId));
   try {
-    await api.saveTabState(json, { discard: true });
+    const result = await api.saveTabState(json, { discard: true });
+    if (active !== useApp.getState().active) return;
+    if (result === "notOwner") throw new Error("Another window owns the saved tabs. Reconnect before discarding them.");
+    uncheckedOwner = null;
     lastSaved = `${active?.profile?.id ?? ""}:${json}`;
     useApp.setState({ tabsSaveBlocked: false, tabsNotice: null });
     // A change made during the write was skipped while saving was blocked.
@@ -295,8 +338,11 @@ async function discardCurrent(): Promise<void> {
 
 export function startTabPersistence(): () => void {
   const unsubscribe = useApp.subscribe((s, prev) => {
-    if (s.tabs === prev.tabs && s.activeTabId === prev.activeTabId) return;
     if (s.screen !== "workspace") return;
+    if (s.active !== prev.active || prev.screen !== "workspace") {
+      lastSaved = null;
+      uncheckedOwner = null;
+    } else if (s.tabs === prev.tabs && s.activeTabId === prev.activeTabId) return;
     if (timer) clearTimeout(timer);
     if (saveStartedOrEnded(s.tabs, prev.tabs)) {
       // Not debounced: a crash during the save or just after its commit must not restore the
@@ -318,6 +364,7 @@ export function startTabPersistence(): () => void {
     if (timer) clearTimeout(timer);
     timer = null;
     lastSaved = null;
+    uncheckedOwner = null;
     failedNotice = null;
     notifyPending();
   };

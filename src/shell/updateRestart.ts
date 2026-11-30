@@ -7,7 +7,6 @@ export interface RestartEvent { attempt: number; action: "begin" | "prepare" | "
 const WORK_TIMEOUT = 30_000;
 const delay = (ms: number) => new Promise<void>(resolve => setTimeout(resolve, ms));
 
-/** Only the waiter times out. An outstanding tab write keeps its place in the persistence queue. */
 async function within<T>(operation: Promise<T>, ms: number, message: string): Promise<T> {
   let timer: ReturnType<typeof setTimeout> | undefined;
   try {
@@ -63,6 +62,7 @@ export function restartListener() {
     const sealed = useApp.getState().updateStage === "installing";
     useApp.setState({ updateStage: "stopping" });
     // Without this window’s final Ready, native cannot install, even if its end event is lost.
+    clearTimeout(thaw);
     if (!sealed) thaw = setTimeout(() => release(id), 45_000);
     const answer: api.RestartReply = message ? { kind: "blocked", message } : { kind: "cancelled" };
     void (async () => {
@@ -86,7 +86,7 @@ export function restartListener() {
       stop(id, "The workspace changed while saving. Check for updates again.");
     });
     try {
-      await within(flushUpdateTabs(() => waiting(id)), WORK_TIMEOUT, "Could not confirm that your tabs were saved. Check again.");
+      await flushUpdateTabs(id, () => waiting(id));
       if (waiting(id)) {
         approved = true;
         await reply(id, { kind: "approved" });
@@ -102,8 +102,21 @@ export function restartListener() {
       return;
     }
     useApp.setState({ updateAttempt: id, updateStage: "waiting" });
+    // Until we send Ready, an unresponsive native coordinator can safely be abandoned locally.
+    const watch = (ms: number) => {
+      clearTimeout(thaw);
+      thaw = setTimeout(() => {
+        if (!waiting(id)) return;
+        stop(id, "Lost contact with the restart coordinator. Check again.");
+        release(id);
+      }, ms);
+    };
+    watch(10_000);
     if (!(await reply(id, { kind: "received" })) || !waiting(id)) return;
-    heartbeat = setInterval(() => void reply(id, { kind: "heartbeat" }), 2_000);
+    watch(45_000);
+    heartbeat = setInterval(() => {
+      void reply(id, { kind: "heartbeat" }).then(ok => { if (ok && waiting(id)) watch(45_000); });
+    }, 2_000);
     if (useApp.getState().leave) {
       stop(id, "Finish the current prompt, then check for updates again.");
       return;
