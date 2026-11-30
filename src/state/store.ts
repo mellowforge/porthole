@@ -297,7 +297,7 @@ export const quitNeedsAsk = (s: Pick<AppState, "screen" | "tabs" | "leave">): bo
 export interface AppState {
   connectionFormDirty: boolean;
   updateAttempt: number | null;
-  updateInstalling: boolean;
+  updateStage: "waiting" | "stopping" | "installing";
   screen: "connections" | "workspace";
   connections: ConnectionProfile[];
   loadError: string | null;
@@ -402,7 +402,7 @@ export interface AppState {
 export const useApp = create<AppState>((set, get) => ({
   connectionFormDirty: false,
   updateAttempt: null,
-  updateInstalling: false,
+  updateStage: "waiting",
   screen: "connections",
   connections: [],
   loadError: null,

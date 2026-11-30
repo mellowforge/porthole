@@ -1,7 +1,7 @@
 //! Coordinates a verified update independently of ordinary quit. All state transitions
 //! and admission of work share a lock; no UI, IPC, storage or install runs under it.
 use std::{
-    collections::HashMap,
+    collections::{HashMap, HashSet},
     sync::{Arc, Mutex, MutexGuard},
     time::{Duration, Instant},
 };
@@ -17,6 +17,7 @@ pub(crate) enum Reply {
     Received,
     Heartbeat,
     Approved,
+    Ready,
     Cancelled,
     Blocked { message: String },
 }
@@ -31,6 +32,7 @@ struct Attempt {
     next: usize,
     requested: Instant,
     seen: HashMap<String, Instant>,
+    preparing: Option<(Instant, HashSet<String>)>,
     failure: Option<String>,
     installing: bool,
 }
@@ -63,6 +65,7 @@ impl Restart {
             next: 0,
             requested: Instant::now(),
             seen: HashMap::new(),
+            preparing: None,
             failure: None,
             installing: false,
         });
@@ -110,8 +113,9 @@ impl Restart {
             return true;
         }
         let received = a.seen.contains_key(label);
+        let head = a.windows.get(a.next).map(String::as_str) == Some(label);
         match reply {
-            Reply::Cancelled | Reply::Blocked { .. } if received => {
+            Reply::Cancelled | Reply::Blocked { .. } if received || head => {
                 if !a.installing {
                     a.failure = Some(match reply {
                         Reply::Blocked { message } => format!("{label}: {message}"),
@@ -119,9 +123,13 @@ impl Restart {
                     });
                 }
             }
+            Reply::Ready if received && let Some((_, ready)) = &mut a.preparing => {
+                ready.insert(label.into());
+            }
+            Reply::Received if received => {}
             // A repeated final reply can follow a lost IPC response.
             Reply::Approved if a.windows[..a.next].iter().any(|w| w == label) => {}
-            _ if a.installing || a.windows.get(a.next).map(String::as_str) != Some(label) => {
+            _ if a.installing || !head => {
                 return false;
             }
             Reply::Received => {
@@ -164,7 +172,12 @@ impl Restart {
             .iter()
             .find(|(_, seen)| now.duration_since(**seen) >= LIVENESS_LIMIT)
             .map(|(w, _)| w);
-        if let Some(w) = missing.or(silent) {
+        let unprepared = a
+            .preparing
+            .as_ref()
+            .filter(|(started, _)| now.duration_since(*started) >= RECEIPT_LIMIT)
+            .and_then(|(_, ready)| a.windows.iter().find(|w| !ready.contains(*w)));
+        if let Some(w) = missing.or(silent).or(unprepared) {
             return Err(format!(
                 "{w} did not acknowledge the restart. Reopen that window and check again."
             ));
@@ -183,7 +196,41 @@ impl Restart {
         Ok(a.windows.get(a.next).cloned())
     }
 
-    /// Irreversible handoff to the installer. No command or window can enter after this.
+    /// After every window durably approves, ask each to close its Cancel control before installation.
+    pub(super) fn prepare(&self, id: u64) -> Result<Vec<String>, String> {
+        let mut state = self.lock();
+        let a = state
+            .attempt
+            .as_mut()
+            .filter(|a| a.id == id)
+            .ok_or("The restart was cancelled.")?;
+        Self::check(a, Instant::now())?;
+        if a.next != a.windows.len() {
+            return Err("Some windows are still deciding.".into());
+        }
+        a.preparing
+            .get_or_insert_with(|| (Instant::now(), HashSet::new()));
+        Ok(a.windows.clone())
+    }
+
+    pub(super) fn ready(&self, id: u64) -> Result<bool, String> {
+        let state = self.lock();
+        let a = state
+            .attempt
+            .as_ref()
+            .filter(|a| a.id == id)
+            .ok_or("The restart was cancelled.")?;
+        Self::check(a, Instant::now())?;
+        Ok(Self::all_ready(a))
+    }
+
+    fn all_ready(a: &Attempt) -> bool {
+        a.preparing
+            .as_ref()
+            .is_some_and(|(_, ready)| ready.len() == a.windows.len())
+    }
+
+    /// Blocks guarded work until restart or installation failure cleanup.
     pub(super) fn commit(&self, id: u64) -> Result<(), String> {
         let mut state = self.lock();
         let busy = !state.active.is_empty();
@@ -193,7 +240,7 @@ impl Restart {
             .filter(|a| a.id == id)
             .ok_or("The restart was cancelled.")?;
         Self::check(a, Instant::now())?;
-        if busy || a.installing || a.next != a.windows.len() {
+        if busy || a.installing || !Self::all_ready(a) {
             return Err(
                 "Porthole is still busy. Wait for outstanding work, then check again.".into(),
             );

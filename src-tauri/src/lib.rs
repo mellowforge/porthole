@@ -175,6 +175,7 @@ pub fn run() {
                         return macos_quit::Reply::Cancel;
                     }
                     if windows::quit_needs_no_prompt(&app) {
+                        app.state::<windows::QuitSequence>().mark_exiting();
                         return macos_quit::Reply::Now;
                     }
                     macos_quit::bring_app_to_front();

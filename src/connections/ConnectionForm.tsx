@@ -1,5 +1,6 @@
 import { isMac } from "../platform";
 import { useLayoutEffect, useRef, useState } from "react";
+import { flushSync } from "react-dom";
 import isEqual from "lodash/isEqual";
 import * as api from "../api/tauri";
 import type { ConnectionProfile, DbKind, Environment, NetworkProfile, ProfileBase, SshAttempt, SslMode } from "../api/types";
@@ -247,14 +248,11 @@ export function ConnectionForm({ initial, onSaved, onDeleted }: Props) {
 
   useShortcuts({ "mod+enter": () => void (confirmingDelete || prompt || busy || invalid || p.transport === "uri" || connect()) });
 
-  const choose = async () => {
-    try {
-      const path = await api.pickDatabaseFile();
-      if (path !== null) setFile(path);
-    } catch (e) {
-      setStatus({ kind: "error", text: errorMessage(e) });
-    }
-  };
+  const choose = () => run(async () => {
+    const path = await api.pickDatabaseFile();
+    // Publish the form’s dirty state before the tracked picker operation becomes idle.
+    if (path !== null) flushSync(() => setFile(path));
+  }, false);
 
   // URI connections can't be edited until their form exists.
   if (p.transport === "uri") {

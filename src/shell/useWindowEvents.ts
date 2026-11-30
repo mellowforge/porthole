@@ -2,7 +2,7 @@ import { restartListener, type RestartEvent } from "./updateRestart";
 import { listen } from "@tauri-apps/api/event";
 import { getCurrentWebviewWindow } from "@tauri-apps/api/webviewWindow";
 import { getCurrentWindow } from "@tauri-apps/api/window";
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import * as api from "../api/tauri";
 import { schemaIsDatabase, targetName } from "../connections/profile";
 import { flushTabState, onTabStatePendingChange, tabStatePending } from "../state/persist";
@@ -35,6 +35,7 @@ export const windowTitle = (active: ReturnType<typeof useApp.getState>["active"]
  * and saved-query changes made in other windows, and the window title. Mount once, in `App`.
  */
 export function useWindowEvents() {
+  const coordinator = useRef<ReturnType<typeof restartListener> | null>(null);
   const [download, setDownload] = useState("");
   useEffect(() => {
     // Not available in a plain browser (`?mock`) or in tests.
@@ -50,6 +51,7 @@ export function useWindowEvents() {
       .then(keep, fail("listen open-window-failed"));
 
     const restart = restartListener();
+    coordinator.current = restart;
     getCurrentWebviewWindow()
       .listen<RestartEvent>("update-restart", ({ payload }) => { if (!disposed) restart.handle(payload); })
       .then(keep, fail("listen update-restart"));
@@ -107,11 +109,12 @@ export function useWindowEvents() {
 
     return () => {
       disposed = true;
+      coordinator.current = null;
       restart.dispose();
       unlisten.forEach((u) => u());
       unsubscribe();
       offPending();
     };
   }, []);
-  return download;
+  return { download, cancelUpdate: () => coordinator.current?.cancel() };
 }

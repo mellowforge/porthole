@@ -244,17 +244,29 @@ impl AppDb {
     }
 
     pub async fn save_tab_state(&self, connection_id: &str, json: &str) -> AppResult<()> {
-        sqlx::query(
+        self.write_tab_state(connection_id, json, true, None).await.map(|_| ())
+    }
+
+    /// A promoted window can replace an unseen empty row only while it still matches what was inspected.
+    pub(crate) async fn save_tab_state_if_unchanged(&self, id: &str, json: &str, previous: Option<&str>) -> AppResult<bool> {
+        self.write_tab_state(id, json, false, previous).await
+    }
+
+    async fn write_tab_state(&self, connection_id: &str, json: &str, overwrite: bool, previous: Option<&str>) -> AppResult<bool> {
+        let write = sqlx::query(
             "INSERT INTO tab_state (connection_id, json, updated_at) \
              VALUES (?, ?, strftime('%Y-%m-%dT%H:%M:%fZ','now')) \
-             ON CONFLICT(connection_id) DO UPDATE SET json = excluded.json, updated_at = excluded.updated_at",
+             ON CONFLICT(connection_id) DO UPDATE SET json = excluded.json, updated_at = excluded.updated_at \
+             WHERE ? OR tab_state.json = ?",
         )
         .bind(connection_id)
         .bind(json)
+        .bind(overwrite)
+        .bind(previous)
         .execute(&self.pool)
         .await
         .map_err(storage)?;
-        Ok(())
+        Ok(write.rows_affected() == 1)
     }
 }
 

@@ -234,7 +234,7 @@ describe("persist", () => {
     useApp.setState({ screen: "workspace", tabsSaveBlocked: true, tabsNotice: "broken", tabs: [q()], activeTabId: "q:1" });
     await discardStoredTabs();
     expect(api.saveTabState).toHaveBeenCalledTimes(1);
-    expect(api.saveTabState).toHaveBeenCalledWith(JSON.stringify(serializeTabs([q()], "q:1")));
+    expect(api.saveTabState).toHaveBeenCalledWith(JSON.stringify(serializeTabs([q()], "q:1")), { discard: true });
     expect(useApp.getState().tabsSaveBlocked).toBe(false);
     expect(useApp.getState().tabsNotice).toBeNull();
     useApp.setState({ tabs: [q({ sql: "select 2" })] });
@@ -382,6 +382,19 @@ describe("final update snapshot", () => {
     finish();
     await Promise.all([old, final]);
     expect(api.saveUpdateTabs).toHaveBeenCalledWith("c1", expect.stringContaining("final draft"));
+  });
+
+  it("drops a queued strict snapshot after its attempt has ended", async () => {
+    workspace();
+    let finish!: () => void;
+    vi.mocked(api.saveTabState).mockImplementationOnce(() => new Promise<void>(resolve => { finish = resolve; }));
+    const old = flushTabState();
+    let current = true;
+    const queued = flushUpdateTabs(() => current);
+    current = false;
+    finish();
+    await Promise.all([old, queued]);
+    expect(api.saveUpdateTabs).not.toHaveBeenCalled();
   });
 
   it("refuses non-owner drafts, failed restores and storage errors", async () => {

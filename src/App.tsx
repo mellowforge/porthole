@@ -1,6 +1,5 @@
 import { useEffect, useLayoutEffect, useRef } from "react";
 import { homeDir } from "@tauri-apps/api/path";
-import { updateReply } from "./api/tauri";
 import { Button } from "./components/Button";
 import { ConnectionsScreen } from "./connections/ConnectionsScreen";
 import { setHomeDir } from "./connections/profile";
@@ -16,10 +15,10 @@ function App() {
   const loadConnections = useApp((s) => s.loadConnections);
 
   const attempt = useApp((s) => s.updateAttempt);
-  const installing = useApp((s) => s.updateInstalling);
+  const stage = useApp((s) => s.updateStage);
   const leave = useApp((s) => s.leave);
   const content = useRef<HTMLElement>(null);
-  const download = useWindowEvents();
+  const { download, cancelUpdate } = useWindowEvents();
   useLayoutEffect(() => {
     if (content.current) content.current.inert = attempt !== null;
     const portal = document.getElementById("portal");
@@ -63,9 +62,9 @@ function App() {
       {attempt !== null && !leave && (
         <div className="leave-scrim">
           <div className="leave-sheet" role="dialog" aria-label="Update restart">
-            <p role="status">{installing ? "Installing the update…" : "Waiting for Porthole windows and active work before restarting…"}</p>
+            <p role="status">{stage === "installing" ? "Preparing to install the update…" : stage === "stopping" ? "Cancelling the update…" : "Waiting for Porthole windows and active work before restarting…"}</p>
             <div className="leave-actions">
-              <Button variant="secondary" disabled={installing} label="Cancel update" onClick={() => void updateReply(attempt, { kind: "cancelled" }).catch(() => {})} />
+              <Button variant="secondary" disabled={stage !== "waiting"} label="Cancel update" onClick={cancelUpdate} />
             </div>
           </div>
         </div>

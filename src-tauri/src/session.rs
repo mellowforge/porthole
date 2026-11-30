@@ -19,6 +19,14 @@ struct Entry {
     /// False once the window has left the workspace: it no longer saves or restores tabs,
     /// and does not keep another window on the same connection from doing so.
     owns_tab_state: bool,
+    /// This workspace has loaded its connection’s tabs or successfully established the saved snapshot.
+    has_tab_baseline: bool,
+}
+
+pub(crate) struct TabOwner {
+    pub connection_id: String,
+    pub seq: u64,
+    pub has_baseline: bool,
 }
 
 /// Active connection per window label. The lock is a plain mutex, never held across an
@@ -88,7 +96,7 @@ impl Sessions {
     /// connecting must not wait on, say, a long export still holding one.
     fn insert(&self, label: &str, profile: ConnectionProfile, driver: Arc<dyn Driver>) -> u64 {
         let seq = NEXT_SEQ.fetch_add(1, Ordering::SeqCst);
-        let previous = self.map().insert(label.to_string(), Entry { profile, driver, seq, owns_tab_state: true });
+        let previous = self.map().insert(label.to_string(), Entry { profile, driver, seq, owns_tab_state: true, has_tab_baseline: false });
         if let Some(old) = previous {
             tokio::spawn(async move { old.driver.close().await });
         }
@@ -160,6 +168,10 @@ impl Sessions {
     /// on the same connection connected first, or this one has released it. `NotFound`
     /// without a session.
     pub async fn tab_state_connection(&self, label: &str) -> AppResult<Option<String>> {
+        Ok(self.tab_owner(label)?.map(|owner| owner.connection_id))
+    }
+
+    pub(crate) fn tab_owner(&self, label: &str) -> AppResult<Option<TabOwner>> {
         let map = self.map();
         let mine = map.get(label).ok_or_else(|| AppError::NotFound("No active connection".into()))?;
         if !mine.owns_tab_state {
@@ -167,12 +179,21 @@ impl Sessions {
         }
         let id = &mine.profile.id;
         let earlier = map.values().any(|e| e.owns_tab_state && e.profile.id == *id && e.seq < mine.seq);
-        Ok((!earlier).then(|| id.clone()))
+        Ok((!earlier).then(|| TabOwner {
+            connection_id: id.clone(), seq: mine.seq, has_baseline: mine.has_tab_baseline,
+        }))
+    }
+
+    pub(crate) fn accept_tab_baseline(&self, label: &str, seq: u64) -> AppResult<()> {
+        let mut map = self.map();
+        let entry = map.get_mut(label).filter(|e| e.seq == seq && e.owns_tab_state)
+            .ok_or_else(|| AppError::Storage("The connection changed while accessing saved tabs.".into()))?;
+        entry.has_tab_baseline = true;
+        Ok(())
     }
 
     /// The window left the workspace for the Connections screen (after its last tab-state
-    /// save): it stops owning its connection's tab state, so the next window on that
-    /// connection saves. The session itself stays until the window connects again.
+    /// save). The next window becomes eligible to save. The session stays until reconnect.
     pub fn release_tab_state(&self, label: &str) {
         if let Some(entry) = self.map().get_mut(label) {
             entry.owns_tab_state = false;

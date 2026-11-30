@@ -521,18 +521,23 @@ pub async fn list_history(
 
 /// The window's stored tabs, when it owns its connection's tab state; `None` otherwise.
 pub async fn load_tab_state_for(db: &AppDb, sessions: &Sessions, label: &str) -> AppResult<Option<String>> {
-    match sessions.tab_state_connection(label).await? {
-        Some(connection_id) => db.load_tab_state(&connection_id).await,
-        None => Ok(None),
-    }
+    let Some(owner) = sessions.tab_owner(label)? else { return Ok(None) };
+    let snapshot = db.load_tab_state(&owner.connection_id).await?;
+    sessions.accept_tab_baseline(label, owner.seq)?;
+    Ok(snapshot)
 }
 
-/// Saves the window's tabs when it owns its connection's tab state; does nothing otherwise.
+/// Let an explicit discard replace a snapshot that failed to load. An ordinary save must preserve it.
+async fn discard_tab_state_for(db: &AppDb, sessions: &Sessions, label: &str, json: &str) -> AppResult<()> {
+    let Some(owner) = sessions.tab_owner(label)? else { return Ok(()) };
+    db.save_tab_state(&owner.connection_id, json).await?;
+    sessions.accept_tab_baseline(label, owner.seq)?;
+    Ok(())
+}
+
+/// Saves the window's tabs when it owns the connection and can safely replace the stored snapshot.
 pub async fn save_tab_state_for(db: &AppDb, sessions: &Sessions, label: &str, json: &str) -> AppResult<()> {
-    match sessions.tab_state_connection(label).await? {
-        Some(connection_id) => db.save_tab_state(&connection_id, json).await,
-        None => Ok(()),
-    }
+    persist_tabs(db, sessions, label, None, json).await.map(|_| ())
 }
 
 /// Only the first window on a connection restores its tabs; any other starts empty.
@@ -547,40 +552,73 @@ pub async fn load_tab_state(
 
 /// Only the first window on a connection saves its tabs; for any other this does nothing.
 /// When that window disconnects, closes or leaves for the Connections screen, the next
-/// one's next save writes.
+/// one can save after restoring or establishing its snapshot.
 #[tauri::command]
 pub async fn save_tab_state(
     window: tauri::Window,
     db: State<'_, AppDb>,
     sessions: State<'_, Sessions>,
     json: String,
+    discard: Option<bool>,
 ) -> AppResult<()> {
     #[cfg(target_os = "macos")]
     let _activity = crate::restart::activity(&window)?;
+    if discard == Some(true) {
+        return discard_tab_state_for(&db, &sessions, window.label(), &json).await;
+    }
     save_tab_state_for(&db, &sessions, window.label(), &json).await
 }
 
-#[cfg(target_os = "macos")]
 #[derive(serde::Serialize, Debug, PartialEq)]
 #[serde(rename_all = "camelCase")]
 pub(crate) enum TabCommit {
     Committed,
     Unchanged,
     NotOwner,
+    Preserved,
+}
+
+fn empty_tab_snapshot(json: &str) -> bool {
+    serde_json::from_str::<serde_json::Value>(json).is_ok_and(|v|
+        v["v"] == 1 && v["tabs"].as_array().is_some_and(Vec::is_empty))
 }
 
 #[cfg(target_os = "macos")]
 async fn commit_update_tabs(db: &AppDb, sessions: &Sessions, label: &str, expected: &str, json: &str) -> AppResult<TabCommit> {
-    let Some(owner) = sessions.tab_state_connection(label).await? else {
-        return Ok(TabCommit::NotOwner);
-    };
-    if owner != expected {
+    persist_tabs(db, sessions, label, Some(expected), json).await
+}
+
+async fn persist_tabs(db: &AppDb, sessions: &Sessions, label: &str, expected: Option<&str>, json: &str) -> AppResult<TabCommit> {
+    let Some(owner) = sessions.tab_owner(label)? else { return Ok(TabCommit::NotOwner) };
+    let id = &owner.connection_id;
+    if expected.is_some_and(|expected| expected != id) {
         return Err(AppError::Storage("The connection changed before its tabs could be saved.".into()));
     }
-    if db.load_tab_state(&owner).await?.as_deref() == Some(json) {
+    if owner.has_baseline && expected.is_none() {
+        db.save_tab_state(id, json).await?;
+        return Ok(TabCommit::Committed);
+    }
+
+    let previous = db.load_tab_state(id).await?;
+    if previous.as_deref() == Some(json) {
+        sessions.accept_tab_baseline(label, owner.seq)?;
         return Ok(TabCommit::Unchanged);
     }
-    db.save_tab_state(&owner, json).await?;
+    if owner.has_baseline {
+        db.save_tab_state(id, json).await?;
+    } else {
+        // A promoted secondary started without restoring the previous owner’s workspace.
+        if previous.as_deref().is_some_and(|s| !empty_tab_snapshot(s)) {
+            if empty_tab_snapshot(json) {
+                return Ok(TabCommit::Preserved);
+            }
+            return Err(AppError::Storage("This window has not loaded the previous window’s saved tabs. Save your drafts separately, close the tabs in this window, and reconnect.".into()));
+        }
+        if !db.save_tab_state_if_unchanged(id, json, previous.as_deref()).await? {
+            return Err(AppError::Storage("The saved tabs changed. Reconnect before saving tabs or updating.".into()));
+        }
+        sessions.accept_tab_baseline(label, owner.seq)?;
+    }
     Ok(TabCommit::Committed)
 }
 
@@ -593,8 +631,7 @@ pub(crate) async fn save_update_tabs(
     commit_update_tabs(&db, &sessions, window.label(), &connection_id, &json).await
 }
 
-/// The window left the workspace (its tabs were just saved): another window on the same
-/// connection becomes the one that saves.
+/// Releases tab ownership after the window finishes saving and leaves its workspace.
 #[tauri::command]
 pub fn release_tab_state(window: tauri::Window, sessions: State<'_, Sessions>) -> AppResult<()> {
     #[cfg(target_os = "macos")]
@@ -1183,6 +1220,46 @@ mod tests {
         assert_eq!(db.load_tab_state(&p.id).await.unwrap().as_deref(), Some("{\"owner\":2}"));
     }
 
+    #[cfg(target_os = "macos")]
+    #[tokio::test]
+    async fn promoted_secondary_preserves_the_draft_it_never_loaded() {
+        let (_d, db) = db().await;
+        let sessions = Sessions::default();
+        let profile = db.upsert_connection(profile("")).await.unwrap();
+        sessions.set("a", profile.clone(), fake_driver()).await;
+        sessions.set("b", profile.clone(), fake_driver()).await;
+        assert_eq!(load_tab_state_for(&db, &sessions, "a").await.unwrap(), None);
+        assert_eq!(load_tab_state_for(&db, &sessions, "b").await.unwrap(), None);
+        let empty = r#"{"v":1,"tabs":[],"activeTabId":null}"#;
+        let draft = r#"{"v":1,"tabs":[{"kind":"query","sql":"important draft"}]}"#;
+        save_tab_state_for(&db, &sessions, "b", empty).await.unwrap();
+        save_tab_state_for(&db, &sessions, "a", draft).await.unwrap();
+        sessions.take("a");
+        save_tab_state_for(&db, &sessions, "b", empty).await.unwrap();
+        commit_update_tabs(&db, &sessions, "b", &profile.id, empty).await.unwrap();
+        assert_eq!(db.load_tab_state(&profile.id).await.unwrap().as_deref(), Some(draft));
+        assert!(commit_update_tabs(&db, &sessions, "b", &profile.id, "different draft").await.is_err());
+        assert_eq!(db.load_tab_state(&profile.id).await.unwrap().as_deref(), Some(draft));
+    }
+
+    #[cfg(target_os = "macos")]
+    #[tokio::test]
+    async fn rejected_update_write_leaves_the_last_snapshot_intact() {
+        use sqlx::{Connection, SqliteConnection};
+        let (dir, db) = db().await;
+        let sessions = Sessions::default();
+        let profile = db.upsert_connection(profile("")).await.unwrap();
+        sessions.set("w", profile.clone(), fake_driver()).await;
+        load_tab_state_for(&db, &sessions, "w").await.unwrap();
+        save_tab_state_for(&db, &sessions, "w", "old draft").await.unwrap();
+        let mut conn = SqliteConnection::connect_with(&sqlx::sqlite::SqliteConnectOptions::new().filename(dir.path().join("app.db"))).await.unwrap();
+        sqlx::query("CREATE TRIGGER refuse_update BEFORE UPDATE ON tab_state BEGIN SELECT RAISE(ABORT, 'write denied'); END")
+            .execute(&mut conn).await.unwrap();
+
+        assert!(commit_update_tabs(&db, &sessions, "w", &profile.id, "new draft").await.is_err());
+        assert_eq!(db.load_tab_state(&profile.id).await.unwrap().as_deref(), Some("old draft"));
+    }
+
     #[tokio::test]
     async fn delete_keeps_row_when_secret_delete_fails() {
         let (_d, db) = db().await;
@@ -1233,6 +1310,8 @@ pub async fn pick_ssh_key_file(window: tauri::Window) -> AppResult<Option<String
 
 async fn pick_connection_file(window: tauri::Window, filter: Option<(&str, &[&str])>) -> AppResult<Option<String>> {
     use tauri_plugin_dialog::DialogExt;
+    #[cfg(target_os = "macos")]
+    let _activity = crate::restart::activity(&window)?;
     let (tx, rx) = tokio::sync::oneshot::channel();
     let picker = window
         .app_handle()

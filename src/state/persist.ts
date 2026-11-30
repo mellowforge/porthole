@@ -251,9 +251,10 @@ function cancelTimer() {
 }
 
 /** Called with window input frozen. The ordinary cache includes non-owner no-ops. */
-export async function flushUpdateTabs(): Promise<void> {
+export async function flushUpdateTabs(stillWaiting = () => true): Promise<void> {
   cancelTimer();
   await serializeWrite(async () => {
+    if (!stillWaiting()) return;
     const { active, screen, tabs, activeTabId, tabsSaveBlocked } = useApp.getState();
     if (screen !== "workspace") return;
     if (tabsSaveBlocked) {
@@ -263,7 +264,7 @@ export async function flushUpdateTabs(): Promise<void> {
     if (!active) throw new Error("Reconnect before updating.");
     const json = JSON.stringify(serializeTabs(tabs, activeTabId));
     const result = await api.saveUpdateTabs(active.profile.id, json);
-    if (result === "notOwner" && !tabs.length) return;
+    if ((result === "notOwner" || result === "preserved") && !tabs.length) return;
     if (result === "notOwner") throw new Error("Another window owns the saved tabs. Save your drafts and close the tabs in this window before updating.");
     if (result !== "committed" && result !== "unchanged") throw new Error("Could not confirm that your tabs were saved.");
     lastSaved = `${active.profile.id}:${json}`;
@@ -282,7 +283,7 @@ async function discardCurrent(): Promise<void> {
   const { tabs, activeTabId, active } = useApp.getState();
   const json = JSON.stringify(serializeTabs(tabs, activeTabId));
   try {
-    await api.saveTabState(json);
+    await api.saveTabState(json, { discard: true });
     lastSaved = `${active?.profile?.id ?? ""}:${json}`;
     useApp.setState({ tabsSaveBlocked: false, tabsNotice: null });
     // A change made during the write was skipped while saving was blocked.

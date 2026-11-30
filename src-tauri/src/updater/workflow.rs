@@ -113,17 +113,10 @@ async fn coordinate(app: &AppHandle, verified: super::VerifiedUpdate) -> Result<
         let app = worker.clone();
         worker
             .run_on_main_thread(move || {
-                let result = if app.state::<windows::QuitSequence>().head().is_some() {
+                let result = if app.state::<windows::QuitSequence>().in_progress() {
                     Err("Finish quitting before checking for updates again.".into())
                 } else {
-                    let windows = app.webview_windows();
-                    let focused = windows
-                        .values()
-                        .find(|w| w.is_focused().unwrap_or(false))
-                        .map(|w| w.label().to_string());
-                    let labels =
-                        windows::quit_order(focused.as_deref(), windows.into_keys().collect());
-                    app.state::<Restart>().begin(labels)
+                    app.state::<Restart>().begin(windows::ordered_windows(&app))
                 };
                 let _ = send.send(result);
             })
@@ -178,19 +171,24 @@ async fn approve_and_install(
         tokio::time::sleep(Duration::from_millis(100)).await;
     }
 
+    for label in state.prepare(id)? {
+        app.emit_to(
+            &label,
+            "update-restart",
+            RestartEvent {
+                attempt: id,
+                action: "prepare",
+            },
+        )
+        .map_err(|_| format!("Could not reach {label}. Check for updates again."))?;
+    }
+    while !state.ready(id)? {
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+
     let app = app.clone();
     tauri::async_runtime::spawn_blocking(move || {
         app.state::<Restart>().commit(id)?;
-        for label in app.webview_windows().keys() {
-            let _ = app.emit_to(
-                label,
-                "update-restart",
-                RestartEvent {
-                    attempt: id,
-                    action: "install",
-                },
-            );
-        }
         let installed = verified.install().map_err(|e| e.to_string())?;
         // Keep both the coordinator and the service lease closed to new work until exit.
         app.manage(installed);
