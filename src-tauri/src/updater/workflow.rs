@@ -3,7 +3,7 @@ use std::time::Duration;
 
 use serde::Serialize;
 use tauri::{AppHandle, Emitter, Manager};
-use tauri_plugin_dialog::{DialogExt, MessageDialogButtons};
+use tauri_plugin_dialog::{DialogExt, MessageDialogBuilder, MessageDialogButtons};
 use tokio::sync::oneshot;
 
 use crate::{restart::Restart, windows};
@@ -36,19 +36,20 @@ pub(crate) fn start(app: &AppHandle, manual: bool) {
             }
         };
         let (send, answer) = oneshot::channel();
-        app.dialog()
-            .message(format!(
+        update_dialog(
+            &app,
+            format!(
                 "Porthole {} is available. Download it and restart when your windows are ready?",
                 update.version()
-            ))
-            .title("Porthole Update")
-            .buttons(MessageDialogButtons::OkCancelCustom(
-                "Download and Restart".into(),
-                "Later".into(),
-            ))
-            .show(move |yes| {
-                let _ = send.send(yes);
-            });
+            ),
+        )
+        .buttons(MessageDialogButtons::OkCancelCustom(
+            "Download and Restart".into(),
+            "Later".into(),
+        ))
+        .show(move |yes| {
+            let _ = send.send(yes);
+        });
         if answer.await != Ok(true) {
             return;
         }
@@ -83,10 +84,24 @@ pub(crate) fn start(app: &AppHandle, manual: bool) {
 }
 
 fn inform(app: &AppHandle, message: impl Into<String>) {
-    app.dialog()
+    update_dialog(app, message).show(|_| {});
+}
+
+fn update_dialog(app: &AppHandle, message: impl Into<String>) -> MessageDialogBuilder<tauri::Wry> {
+    let dialog = app
+        .dialog()
         .message(message.into())
-        .title("Porthole Update")
-        .show(|_| {});
+        .title("Porthole Update");
+    let windows = app.webview_windows();
+    let parent = windows
+        .values()
+        .find(|w| w.is_focused().unwrap_or(false))
+        .or_else(|| windows.get(windows::MAIN_LABEL))
+        .or_else(|| windows.values().next());
+    match parent {
+        Some(window) => dialog.parent(window),
+        None => dialog,
+    }
 }
 
 async fn coordinate(app: &AppHandle, verified: super::VerifiedUpdate) -> Result<(), String> {

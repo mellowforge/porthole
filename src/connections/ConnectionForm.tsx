@@ -203,7 +203,7 @@ export function ConnectionForm({ initial, onSaved, onDeleted }: Props) {
   // An explicitly cleared credential on an existing profile is a pending Keychain deletion.
   // Only the boolean leaves this component. New empty forms have no stored password to delete.
   const credentialDraft = isSaved || password ? savePassword : undefined;
-  const dirty = !isEqual(p, savedDraft.profile) || credentialDraft !== savedDraft.password;
+  const dirty = prompt !== null || !isEqual(p, savedDraft.profile) || credentialDraft !== savedDraft.password;
   useLayoutEffect(() => {
     useApp.setState({ connectionFormDirty: dirty });
     return () => useApp.setState({ connectionFormDirty: false });

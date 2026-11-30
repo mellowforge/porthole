@@ -142,12 +142,13 @@ impl Restart {
     }
 
     pub(crate) fn window_gone(&self, label: &str) {
-        if let Some(a) = self.lock().attempt.as_mut() {
-            if !a.installing && a.windows.iter().any(|w| w == label) {
-                a.failure = Some(format!(
-                    "{label} closed or reloaded. Check for updates again."
-                ));
-            }
+        if let Some(a) = self.lock().attempt.as_mut()
+            && !a.installing
+            && a.windows.iter().any(|w| w == label)
+        {
+            a.failure = Some(format!(
+                "{label} closed or reloaded. Check for updates again."
+            ));
         }
     }
 

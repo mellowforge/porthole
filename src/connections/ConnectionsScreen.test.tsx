@@ -331,6 +331,18 @@ describe("update restart from the connection form", () => {
     await check(3, "approved");
   });
 
+  it("waits for the SSH passphrase prompt on an unchanged saved connection", async () => {
+    const ssh = { host: "bastion.example", port: 22, user: "dev", auth: { method: "keyFile" as const, privateKeyPath: "/tmp/key" } };
+    useApp.setState({ connections: [profile({ id: "ssh", ssh })], selectedConnectionId: "ssh" });
+    vi.mocked(api.testConnection).mockRejectedValueOnce({ kind: "sshPassphrase", message: "Enter your passphrase." });
+    render(<ConnectionsScreen />);
+    await userEvent.click(screen.getByRole("button", { name: "Test connection" }));
+    await userEvent.type(await screen.findByLabelText("Private key passphrase"), "fixture");
+    await check(1, "blocked");
+    await userEvent.click(screen.getByRole("button", { name: "Cancel" }));
+    await check(2, "approved");
+  });
+
   it("protects a password-only edit on an existing profile until its save succeeds", async () => {
     useApp.setState({ selectedConnectionId: "l" });
     render(<ConnectionsScreen />);

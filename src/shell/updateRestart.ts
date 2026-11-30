@@ -93,7 +93,7 @@ export function restartListener() {
     if (screen === "workspace") {
       requestLeave("update", leaveTabIds(tabs), () => void approve(id), () => void reply(id, { kind: "cancelled" }));
     } else if (connectionFormDirty) {
-      await reply(id, { kind: "blocked", message: "Save or discard your connection changes, then check for updates again." });
+      await reply(id, { kind: "blocked", message: "Finish the connection form or dismiss its SSH prompt, then check for updates again." });
     } else {
       await approve(id);
     }
