@@ -1,5 +1,6 @@
 use std::{
-    path::Path,
+    os::unix::fs::MetadataExt,
+    path::{Path, PathBuf},
     sync::{
         Arc,
         atomic::{AtomicBool, Ordering},
@@ -26,6 +27,10 @@ pub(crate) enum UpdateError {
     Busy,
     #[error("Install Porthole from the latest DMG to enable automatic updates.")]
     Unbundled,
+    #[error(
+        "The Porthole app bundle changed. Reopen Porthole and check again, or install the latest DMG."
+    )]
+    BundleChanged,
     #[error("Could not check for updates. Try again.")]
     Check(#[source] tauri_plugin_updater::Error),
     #[error("The update feed did not provide a universal macOS package.")]
@@ -119,13 +124,7 @@ async fn check_at<R: Runtime>(
     let service = app
         .try_state::<UpdateService>()
         .ok_or(UpdateError::Unavailable)?;
-    // The updater falls back to replacing the parent directory of an unbundled executable.
-    let executable = executable
-        .filter(|path| bundled_executable(path))
-        .ok_or(UpdateError::Unbundled)?;
-    service
-        .check(app.updater_builder().executable_path(executable))
-        .await
+    service.check(app.updater_builder(), executable).await
 }
 
 fn bundled_executable(executable: &Path) -> bool {
@@ -137,19 +136,65 @@ fn bundled_executable(executable: &Path) -> bool {
         .is_some_and(|extension| extension.eq_ignore_ascii_case("app"))
 }
 
+struct BundleTarget {
+    path: PathBuf,
+    identity: (u64, u64),
+}
+
+impl BundleTarget {
+    fn capture(executable: Option<&Path>) -> Result<(Self, PathBuf), UpdateError> {
+        // The updater falls back to replacing the parent directory of an unbundled executable.
+        let executable = executable
+            .filter(|path| bundled_executable(path))
+            .ok_or(UpdateError::Unbundled)?;
+        let path = tauri_plugin_updater::extract_path_from_executable(executable)
+            .map_err(UpdateError::Check)?
+            .canonicalize()
+            .map_err(|_| UpdateError::BundleChanged)?;
+        let executable = path
+            .join("Contents/MacOS")
+            .join(executable.file_name().ok_or(UpdateError::Unbundled)?);
+        if !bundled_executable(&executable) {
+            return Err(UpdateError::Unbundled);
+        }
+        let identity = bundle_identity(&path).ok_or(UpdateError::BundleChanged)?;
+        Ok((Self { path, identity }, executable))
+    }
+
+    fn ensure_current(&self) -> Result<(), UpdateError> {
+        if bundle_identity(&self.path) == Some(self.identity) {
+            Ok(())
+        } else {
+            Err(UpdateError::BundleChanged)
+        }
+    }
+}
+
+fn bundle_identity(path: &Path) -> Option<(u64, u64)> {
+    // The installer renames this directory entry, so reject symlinks at the final path.
+    let metadata = std::fs::symlink_metadata(path).ok()?;
+    metadata.is_dir().then(|| (metadata.dev(), metadata.ino()))
+}
+
 struct UpdateService {
     busy: Arc<AtomicBool>,
     loopback: bool,
 }
 
 impl UpdateService {
-    async fn check(&self, updater: UpdaterBuilder) -> Result<Option<AvailableUpdate>, UpdateError> {
+    async fn check(
+        &self,
+        updater: UpdaterBuilder,
+        executable: Option<&Path>,
+    ) -> Result<Option<AvailableUpdate>, UpdateError> {
         self.busy
             .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
             .map_err(|_| UpdateError::Busy)?;
         let flight = UpdateFlight(Arc::clone(&self.busy));
+        let (bundle, executable) = BundleTarget::capture(executable)?;
         let loopback = self.loopback;
         let updater = updater
+            .executable_path(executable)
             .timeout(CHECK_TIMEOUT)
             .configure_client(move |client| {
                 if loopback {
@@ -167,7 +212,11 @@ impl UpdateService {
         if update.raw_json["platforms"][TARGET].is_null() {
             return Err(UpdateError::MissingUniversalArchive);
         }
-        Ok(Some(AvailableUpdate { update, flight }))
+        Ok(Some(AvailableUpdate {
+            update,
+            bundle,
+            flight,
+        }))
     }
 }
 
@@ -182,6 +231,7 @@ impl Drop for UpdateFlight {
 
 pub(crate) struct AvailableUpdate {
     update: Update,
+    bundle: BundleTarget,
     flight: UpdateFlight,
 }
 
@@ -194,7 +244,11 @@ impl AvailableUpdate {
         self,
         on_chunk: impl FnMut(usize, Option<u64>) + Send,
     ) -> Result<VerifiedUpdate, UpdateError> {
-        let Self { mut update, flight } = self;
+        let Self {
+            mut update,
+            bundle,
+            flight,
+        } = self;
         // The plugin sets the artifact timeout separately from the manifest timeout.
         update.timeout = Some(DOWNLOAD_TIMEOUT);
         let bytes = update
@@ -203,6 +257,7 @@ impl AvailableUpdate {
             .map_err(UpdateError::Download)?;
         Ok(VerifiedUpdate {
             update,
+            bundle,
             bytes,
             flight,
         })
@@ -211,6 +266,7 @@ impl AvailableUpdate {
 
 pub(crate) struct VerifiedUpdate {
     update: Update,
+    bundle: BundleTarget,
     bytes: Vec<u8>,
     flight: UpdateFlight,
 }
@@ -218,6 +274,7 @@ pub(crate) struct VerifiedUpdate {
 impl VerifiedUpdate {
     /// Call from a blocking worker after all windows approve the restart.
     pub(crate) fn install(self) -> Result<InstalledUpdate, UpdateError> {
+        self.bundle.ensure_current()?;
         self.update
             .install(self.bytes)
             .map_err(UpdateError::Install)?;

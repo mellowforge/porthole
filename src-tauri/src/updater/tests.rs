@@ -292,3 +292,49 @@ async fn holds_the_install_lease_until_restart_can_be_requested() {
     drop(installed);
     assert!(feed.check().await.unwrap().is_none());
 }
+
+#[tokio::test]
+#[cfg(debug_assertions)]
+async fn refuses_to_replace_a_different_bundle_at_the_same_path() {
+    let feed = Feed::start(&[(200, "2.0.0")], ARCHIVE).await;
+    let available = feed.check().await.unwrap().unwrap();
+    let verified = available.download(|_, _| {}).await.unwrap();
+
+    let bundle = feed.root.path().join("Fixture.app");
+    std::fs::rename(&bundle, feed.root.path().join("Previous.app")).unwrap();
+    std::fs::create_dir(&bundle).unwrap();
+    std::fs::write(bundle.join("external-update.txt"), "new bundle").unwrap();
+
+    let result = tokio::task::spawn_blocking(move || verified.install())
+        .await
+        .unwrap();
+    assert!(matches!(result, Err(UpdateError::BundleChanged)));
+    assert_eq!(
+        std::fs::read_to_string(bundle.join("external-update.txt")).unwrap(),
+        "new bundle"
+    );
+    assert!(feed.check().await.unwrap().is_none());
+}
+
+#[tokio::test]
+#[cfg(debug_assertions)]
+async fn updates_the_canonical_bundle_behind_a_symlink() {
+    let feed = Feed::start(&[(200, "2.0.0")], ARCHIVE).await;
+    let alias = feed.root.path().join("Fixture.app");
+    let bundle = feed.root.path().join("Real.app");
+    std::fs::rename(&alias, &bundle).unwrap();
+    std::os::unix::fs::symlink(&bundle, &alias).unwrap();
+
+    let available = feed.check().await.unwrap().unwrap();
+    let verified = available.download(|_, _| {}).await.unwrap();
+    let _installed = tokio::task::spawn_blocking(move || verified.install())
+        .await
+        .unwrap()
+        .unwrap();
+
+    assert_eq!(std::fs::read_link(alias).unwrap(), bundle);
+    assert_eq!(
+        std::fs::read(bundle.join("Contents/marker.txt")).unwrap(),
+        b"verified updater fixture\n"
+    );
+}
